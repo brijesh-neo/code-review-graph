@@ -274,9 +274,6 @@ def collect_python_receiver_evidence(
 
     callbacks = SimpleNamespace(
         class_fields=lambda node: parser._collect_python_class_fields(node, context),
-        typed_parameters=lambda node: parser._collect_function_typed_parameters(
-            node, "python",
-        ),
         local_names=local_names,
         bind_targets=bind_targets,
         expression_class_evidence=expression_class_evidence,
@@ -358,6 +355,9 @@ def collect_typed_call_targets(
         typed_bindings=lambda node: parser._typed_bindings_from_node(node, language),
         typed_call=typed_call,
     )
+    if language == "python":
+        # Python's typed parameters and typed bindings are read natively.
+        callbacks.native_python = True
     crg_fast.typed_call_walk(
         root, callbacks, parser._MAX_AST_DEPTH, class_types, function_types,
         call_types, block_types, _TYPED_BINDING_TYPES[language], import_map,

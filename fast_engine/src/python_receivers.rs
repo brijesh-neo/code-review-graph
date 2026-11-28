@@ -46,6 +46,53 @@ fn py_strip(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
 
+/// Python's `str.lstrip()`.
+fn py_lstrip(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+}
+
+/// `CodeParser._TRANSPARENT_TYPE_WRAPPERS`.
+pub(crate) const TRANSPARENT_TYPE_WRAPPERS: &[&str] = &["Annotated", "Optional", "Type"];
+/// `CodeParser._NON_RECEIVER_TYPE_NAMES` plus the scalar names
+/// `_base_type_name` refuses.
+const NON_RECEIVER_TYPE_NAMES: &[&str] = &[
+    "Array", "Collection", "Dict", "Iterable", "List", "Map", "Mapping", "MutableList",
+    "MutableMap", "MutableMapping", "ReadonlyArray", "Sequence", "Set", "Tuple", "Union",
+    "dict", "frozenset", "list", "set", "tuple", "None", "bool", "boolean", "float", "int",
+    "number", "str", "string", "unknown", "void",
+];
+
+/// `CodeParser._base_type_name`: the receiver class of an annotation.
+pub(crate) fn base_type_name(annotation: &str) -> Option<&str> {
+    let mut current = py_strip(annotation);
+    for _ in 0..4 {
+        // ``["']?([A-Za-z_][A-Za-z0-9_.]*)`` searched: the name starts at the
+        // first ASCII letter or underscore.
+        let start = current.bytes().position(|b| b.is_ascii_alphabetic() || b == b'_')?;
+        let tail = &current[start..];
+        let len = tail
+            .bytes()
+            .position(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'.'))
+            .unwrap_or(tail.len());
+        let name = &tail[..len];
+        let outer = last_dotted(name);
+        let remainder = py_lstrip(&tail[len..]);
+        if remainder.starts_with("[]") {
+            return None;
+        }
+        if TRANSPARENT_TYPE_WRAPPERS.contains(&outer) {
+            let opening = [current.find('['), current.find('<')].into_iter().flatten().min()?;
+            current = py_lstrip(&current[opening + 1..]);
+            continue;
+        }
+        if NON_RECEIVER_TYPE_NAMES.contains(&outer) {
+            return None;
+        }
+        return Some(outer);
+    }
+    None
+}
+
 fn last_dotted(text: &str) -> &str {
     text.rsplit('.').next().unwrap_or(text)
 }
@@ -272,6 +319,58 @@ impl<'py, 'a> Walk<'py, 'a> {
         ]
     }
 
+    /// `CodeParser._typed_bindings_from_node(node, "python")` of an
+    /// assignment or typed parameter: its one binding, if any.
+    pub(crate) fn python_typed_binding(&self, node: TsNode<'_>) -> Option<(String, String)> {
+        let mut cursor = node.walk();
+        let name = node.child_by_field_name("left").or_else(|| {
+            node.children(&mut cursor).find(|child| child.kind() == "identifier")
+        })?;
+        let type_node = node.child_by_field_name("type")?;
+        let name = self.text(name);
+        let annotation = self.text(type_node);
+        let type_name = base_type_name(&annotation)?;
+        if name.is_empty() {
+            return None;
+        }
+        Some((name, type_name.to_string()))
+    }
+
+    /// `CodeParser._collect_function_typed_parameters(function, "python")`,
+    /// in the order its dict assigns them (a repeated name keeps the last
+    /// type but its first position, as the dict does).
+    pub(crate) fn typed_parameters(
+        &self,
+        function: TsNode<'_>,
+        node: TsNode<'_>,
+        depth: usize,
+        out: &mut Vec<(String, String)>,
+    ) {
+        if depth > self.max_depth {
+            return;
+        }
+        let kind = node.kind();
+        if node != function && kind == "function_definition" {
+            return;
+        }
+        if kind == "typed_parameter" || kind == "typed_default_parameter" {
+            if let Some((name, type_name)) = self.python_typed_binding(node) {
+                match out.iter_mut().find(|(seen, _)| *seen == name) {
+                    Some(slot) => slot.1 = type_name,
+                    None => out.push((name, type_name)),
+                }
+            }
+            return;
+        }
+        if matches!(kind, "block" | "statement_block" | "function_body") {
+            return;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            self.typed_parameters(function, child, depth + 1, out);
+        }
+    }
+
     fn bind(
         &self,
         left: Option<TsNode<'_>>,
@@ -373,11 +472,10 @@ impl<'py, 'a> Walk<'py, 'a> {
                 for parameter in parameter_names.try_iter()? {
                     scoped.call_method1(intern!(py, "pop"), (parameter?, py.None()))?;
                 }
-                let typed = self
-                    .call(intern!(py, "typed_parameters"), (self.wrap(node)?,))?
-                    .cast_into::<PyDict>()?;
+                let mut typed: Vec<(String, String)> = Vec::new();
+                self.typed_parameters(node, node, 0, &mut typed);
                 let class_tag = intern!(py, "class");
-                for (name, type_name) in typed.iter() {
+                for (name, type_name) in typed {
                     scoped.set_item(name, (class_tag, type_name))?;
                 }
                 let function_name = match node.child_by_field_name("name") {
