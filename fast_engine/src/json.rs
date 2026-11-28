@@ -147,3 +147,9 @@ pub fn json_dumps<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     dumps_or(py, value, fallback)
 }
+
+/// `json.dumps(value)` when the value is plain, else None (Python's to write).
+pub(crate) fn plain_dumps(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let mut out = String::new();
+    Ok(push_value(&mut out, value, 0)?.then_some(out))
+}
