@@ -60,6 +60,8 @@ from .migrations import (
     EDGES_COMPOSITE_INDEX_SQL,
     EDGES_TARGET_RESOLUTION_INDEX_SQL,
     LATEST_VERSION,
+    NODES_COMMUNITY_INDEX_SQL,
+    NODES_SYMBOL_INDEX_SQL,
     TARGET_RESOLUTION_EXPR,
     TARGET_RESOLUTION_KINDS,
     get_schema_version,
@@ -1274,6 +1276,9 @@ class GraphStore:
         # transaction. The old rows are deleted in one pass when it ends.
         self._bulk_replaced: set[str] | None = None
         self._bulk_replacing: list[str] = []
+        # While a bulk load runs over an empty graph under the native engine:
+        # the ``crg_fast.FreshStore`` that stores whole batches in one job.
+        self._bulk_fresh: Any = None
         # While grouped_writes() runs: files stored in its open transaction,
         # else None.
         self._write_group: list[int] | None = None
@@ -1313,24 +1318,28 @@ class GraphStore:
         writes its rows. A build killed before it put them back would leave
         them missing, and the migrations that made them have already run.
         ``_init_schema`` restores the base schema's indexes on every open;
-        this restores the two the migrations add.
+        this restores the two the migrations add, and the two node indexes
+        a bulk load over an empty graph also drops.
         """
         present = {
             row[0] for row in self._conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'edges'"
+                "SELECT name FROM sqlite_master WHERE type = 'index' "
+                "AND tbl_name IN ('edges', 'nodes')"
             )
         }
         restored = False
         for name, sql in (
             ("idx_edges_composite", EDGES_COMPOSITE_INDEX_SQL),
             ("idx_edges_kind_target_resolution", EDGES_TARGET_RESOLUTION_INDEX_SQL),
+            ("idx_nodes_community", NODES_COMMUNITY_INDEX_SQL),
+            ("idx_nodes_symbol", NODES_SYMBOL_INDEX_SQL),
         ):
             if name not in present:
                 self._conn.execute(sql)
                 restored = True
         if restored:
             self._conn.commit()
-            logger.warning("Restored edge indexes an interrupted build left out")
+            logger.warning("Restored graph indexes an interrupted build left out")
 
     def _invalidate_cache(self) -> None:
         """Invalidate the cached NetworkX graph after write operations."""
@@ -2239,19 +2248,27 @@ class GraphStore:
         parse, keeps its old edges.
         """
         old_max_id = self._conn.execute("SELECT MAX(id) FROM edges").fetchone()[0]
+        fresh = self._fresh_store() if old_max_id is None else None
+        # Over an empty graph the node indexes go too: nothing the store reads
+        # needs them while native jobs write the rows.
+        tables = ("edges", "nodes") if fresh is not None else ("edges",)
         indexes = self._conn.execute(
             "SELECT name, sql FROM sqlite_master WHERE type = 'index' "
-            "AND tbl_name = 'edges' AND sql IS NOT NULL ORDER BY rowid"
+            f"AND tbl_name IN ({', '.join('?' for _ in tables)}) "  # nosec B608
+            "AND sql IS NOT NULL ORDER BY rowid",
+            tables,
         ).fetchall()
         for name, _sql in indexes:
             self._conn.execute(f'DROP INDEX IF EXISTS "{name}"')  # nosec B608
         self._conn.commit()
+        self._bulk_fresh = fresh
         self._bulk_edge_files = set()
         self._bulk_replaced = set() if old_max_id is not None else None
         self._bulk_replacing.clear()
         try:
             yield True
         finally:
+            self._bulk_fresh = None
             self._bulk_edge_files = None
             replaced, self._bulk_replaced = self._bulk_replaced, None
             self._bulk_replacing.clear()
@@ -2262,7 +2279,7 @@ class GraphStore:
             present = {
                 row[0] for row in self._conn.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'index' "
-                    "AND tbl_name = 'edges'"
+                    "AND tbl_name IN ('edges', 'nodes')"
                 )
             }
             for name, sql in indexes:
@@ -2270,14 +2287,78 @@ class GraphStore:
                     self._conn.execute(sql)
             self._conn.commit()
 
+    def _fresh_store(self) -> Any:
+        """A ``crg_fast.FreshStore`` for a bulk load over an empty graph, else None."""
+        if not self._native_sql:
+            return None
+        try:
+            import crg_fast
+        except ImportError:
+            return None
+        if not hasattr(crg_fast, "FreshStore") or not hasattr(crg_fast, "file_rows_blob"):
+            return None
+        if self._conn.execute("SELECT 1 FROM nodes LIMIT 1").fetchone() is not None:
+            return None
+        return crg_fast.FreshStore()
+
+    def _store_fresh_batch(
+        self, fresh: Any, batch: list[tuple[str, list[NodeInfo], list[EdgeInfo], str]]
+    ) -> None:
+        """:meth:`_replace_file_data` for each file of *batch*, in native jobs.
+
+        A job stores files until one it cannot store exactly as Python would
+        (rows already under its path, a value it does not read as Python
+        does); that file is stored here and the next job takes the rest.
+        Must be called inside an open transaction.
+        """
+        import crg_fast
+
+        normalized = [normalize_file_path(file_path) for file_path, _, _, _ in batch]
+        blobs = [
+            crg_fast.file_rows_blob(path, nodes, edges, fhash)
+            if type(nodes) is list and type(edges) is list else None
+            for path, (_, nodes, edges, fhash) in zip(normalized, batch)
+        ]
+        stems = [PurePosixPath(path or "").stem for path in normalized]
+        codec = self._codec_fields()
+        start = 0
+        while start < len(batch):
+            token = fresh.stage(blobs[start:], stems[start:], codec)
+            try:
+                row = self._conn.execute("SELECT crg_run(?)", (token,)).fetchone()
+            except BaseException:
+                crg_fast.discard_job(token)
+                raise
+            stored = max(int(row[0]), 0)
+            if self._bulk_edge_files is not None:
+                if fresh.bulk_active:
+                    self._bulk_edge_files.update(normalized[start:start + stored])
+                else:
+                    self._bulk_edge_files = None
+            start += stored
+            if start >= len(batch):
+                break
+            file_path, nodes, edges, fhash = batch[start]
+            self._replace_file_data(file_path, nodes, edges, fhash)
+            fresh.note(
+                [normalized[start], *{node.file_path for node in nodes}],
+                self._bulk_edge_files is not None,
+            )
+            start += 1
+        self._invalidate_cache()
+
     def store_file_batch(
         self, batch: list[tuple[str, list[NodeInfo], list[EdgeInfo], str]]
     ) -> None:
         """Atomically replace data for a batch of files in one transaction."""
         self._begin_immediate()
         try:
-            for file_path, nodes, edges, fhash in batch:
-                self._replace_file_data(file_path, nodes, edges, fhash)
+            fresh = self._bulk_fresh
+            if fresh is not None:
+                self._store_fresh_batch(fresh, batch)
+            else:
+                for file_path, nodes, edges, fhash in batch:
+                    self._replace_file_data(file_path, nodes, edges, fhash)
             self._conn.commit()
         except BaseException:
             self._conn.rollback()

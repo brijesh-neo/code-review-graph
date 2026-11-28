@@ -303,9 +303,7 @@ def _migrate_v4(conn: sqlite3.Connection) -> None:
             what="nodes.community_id",
         ):
             _progress("Migration v4: added 'community_id' column to nodes")
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_nodes_community ON nodes(community_id)"
-    )
+    conn.execute(NODES_COMMUNITY_INDEX_SQL)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_communities_parent ON communities(parent_id)"
     )
@@ -398,6 +396,10 @@ EDGES_COMPOSITE_INDEX_SQL = """
         CREATE INDEX IF NOT EXISTS idx_edges_composite
         ON edges(kind, source_qualified, target_qualified, file_path, line)
     """
+# A bulk load over an empty graph drops these too; GraphStore restores a
+# missing one on open, as for the edge indexes above.
+NODES_COMMUNITY_INDEX_SQL = "CREATE INDEX IF NOT EXISTS idx_nodes_community ON nodes(community_id)"
+NODES_SYMBOL_INDEX_SQL = "CREATE INDEX IF NOT EXISTS idx_nodes_symbol ON nodes(symbol)"
 EDGES_TARGET_RESOLUTION_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_edges_kind_target_resolution "
     "ON edges(kind, target_resolution)"
@@ -459,9 +461,7 @@ def _migrate_v10(conn: sqlite3.Connection) -> None:
         "THEN substr(qualified_name, instr(qualified_name, '::') + 2) "
         "ELSE qualified_name END"
     )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_nodes_symbol ON nodes(symbol)"
-    )
+    conn.execute(NODES_SYMBOL_INDEX_SQL)
     _progress("Migration v10: added indexed nodes.symbol column")
 
 
