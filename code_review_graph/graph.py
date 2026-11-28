@@ -55,6 +55,7 @@ from .constants import (
     release_os_memory,
 )
 from .errors import GraphStoreError, is_lock_error
+from .fast_parser import RowsBlob
 from .inheritance import InheritanceIndex
 from .migrations import (
     EDGES_COMPOSITE_INDEX_SQL,
@@ -2287,6 +2288,10 @@ class GraphStore:
                     self._conn.execute(sql)
             self._conn.commit()
 
+    def takes_rows_blobs(self) -> bool:
+        """Whether :meth:`store_file_batch` stores ``RowsBlob`` rows natively now."""
+        return self._bulk_fresh is not None
+
     def _fresh_store(self) -> Any:
         """A ``crg_fast.FreshStore`` for a bulk load over an empty graph, else None."""
         if not self._native_sql:
@@ -2314,11 +2319,18 @@ class GraphStore:
         import crg_fast
 
         normalized = [normalize_file_path(file_path) for file_path, _, _, _ in batch]
-        blobs = [
-            crg_fast.file_rows_blob(path, nodes, edges, fhash)
-            if type(nodes) is list and type(edges) is list else None
-            for path, (_, nodes, edges, fhash) in zip(normalized, batch)
-        ]
+        blobs = []
+        for index, (path, (file_path, nodes, edges, fhash)) in enumerate(zip(normalized, batch)):
+            if isinstance(nodes, RowsBlob):
+                if nodes.path == path:
+                    blobs.append(nodes.blob)
+                    continue
+                nodes, edges = nodes.infos()
+                batch[index] = (file_path, nodes, edges, fhash)
+            blobs.append(
+                crg_fast.file_rows_blob(path, nodes, edges, fhash)
+                if type(nodes) is list and type(edges) is list else None
+            )
         stems = [PurePosixPath(path or "").stem for path in normalized]
         codec = self._codec_fields()
         start = 0
@@ -2339,6 +2351,8 @@ class GraphStore:
             if start >= len(batch):
                 break
             file_path, nodes, edges, fhash = batch[start]
+            if isinstance(nodes, RowsBlob):
+                nodes, edges = nodes.infos()
             self._replace_file_data(file_path, nodes, edges, fhash)
             fresh.note(
                 [normalized[start], *{node.file_path for node in nodes}],
@@ -2358,6 +2372,8 @@ class GraphStore:
                 self._store_fresh_batch(fresh, batch)
             else:
                 for file_path, nodes, edges, fhash in batch:
+                    if isinstance(nodes, RowsBlob):
+                        nodes, edges = nodes.infos()
                     self._replace_file_data(file_path, nodes, edges, fhash)
             self._conn.commit()
         except BaseException:

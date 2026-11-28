@@ -1171,3 +1171,10 @@ pub fn python_ambiguous_method_scopes<'py>(
     }
     Ok(())
 }
+
+/// `(path, node count, edge count)` of an encoded file, without building rows.
+#[pyfunction]
+pub fn rows_counts(blob: &[u8]) -> PyResult<(String, usize, usize)> {
+    let decoded = rows::decode(blob).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok((decoded.path, decoded.nodes.len(), decoded.edges.len()))
+}

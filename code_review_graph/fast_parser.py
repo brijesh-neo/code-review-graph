@@ -444,6 +444,41 @@ def parse_python_rows(
     )
 
 
+class RowsBlob:
+    """A worker's ``rows`` blob of one file, handed to the native store as is.
+
+    *path* is the path the rows were encoded under; the counts are those of
+    the node and edge rows.
+    """
+
+    __slots__ = ("blob", "path", "node_count", "edge_count")
+
+    def __init__(self, blob: bytes, path: str, node_count: int, edge_count: int) -> None:
+        self.blob = blob
+        self.path = path
+        self.node_count = node_count
+        self.edge_count = edge_count
+
+    def __getstate__(self) -> tuple[bytes, str, int, int]:
+        return (self.blob, self.path, self.node_count, self.edge_count)
+
+    def __setstate__(self, state: tuple[bytes, str, int, int]) -> None:
+        self.blob, self.path, self.node_count, self.edge_count = state
+
+    def infos(self) -> tuple[list, list]:
+        """The rows as ``NodeInfo`` and ``EdgeInfo`` lists."""
+        _, _, nodes, edges = rows_to_infos(self.blob)
+        return nodes, edges
+
+
+def rows_blob(blob: bytes) -> RowsBlob:
+    """*blob* with its path and row counts."""
+    import crg_fast
+
+    path, node_count, edge_count = crg_fast.rows_counts(blob)
+    return RowsBlob(blob, path, node_count, edge_count)
+
+
 def rows_to_infos(blob: bytes) -> tuple[str, str, list, list]:
     """Decode a ``rows`` blob back into ``NodeInfo`` and ``EdgeInfo`` lists."""
     import json
