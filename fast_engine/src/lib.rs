@@ -33,6 +33,8 @@ mod communities;
 mod flows;
 mod leiden;
 mod entry_points;
+#[allow(dead_code)]
+mod rows;
 
 const CAPSULE_NAME: &CStr = c"tree_sitter.Language";
 
