@@ -34,6 +34,7 @@ mod flows;
 mod leiden;
 mod entry_points;
 mod py_extract;
+mod py_static;
 #[allow(dead_code)]
 mod rows;
 
@@ -366,5 +367,6 @@ fn crg_fast(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(flows::take_flow_trace, module)?)?;
     module.add_function(wrap_pyfunction!(py_extract::python_extract_rows, module)?)?;
     module.add_function(wrap_pyfunction!(py_extract::decode_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(py_static::python_static_passes, module)?)?;
     Ok(())
 }

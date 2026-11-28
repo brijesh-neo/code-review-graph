@@ -32,6 +32,7 @@ name = "fast_engine"
 version = "0.1.0"
 dependencies = [
  "libsqlite3-sys",
+ "memchr",
  "pyo3",
  "tree-sitter",
 ]

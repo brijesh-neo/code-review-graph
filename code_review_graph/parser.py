@@ -741,6 +741,29 @@ def _python_unreachable_import_positions(
     return frozenset(visitor.positions)
 
 
+# The dead call and import positions the native engine computed for one
+# source (``fast_parser.python_static_passes``), so the extraction of that
+# source skips the ``ast`` passes above. Compared by identity: only the
+# very bytes object the native pass read matches.
+_PY_NATIVE_STATIC: list[
+    Optional[tuple[bytes, frozenset[tuple[int, int]], frozenset[tuple[int, int]]]]
+] = [None]
+
+
+def _python_dead_call_positions(source: bytes) -> frozenset[tuple[int, int]]:
+    native = _PY_NATIVE_STATIC[0]
+    if native is not None and native[0] is source:
+        return native[1]
+    return _python_unreachable_call_positions(source)
+
+
+def _python_dead_import_positions(source: bytes) -> frozenset[tuple[int, int]]:
+    native = _PY_NATIVE_STATIC[0]
+    if native is not None and native[0] is source:
+        return native[2]
+    return _python_unreachable_import_positions(source)
+
+
 # ---------------------------------------------------------------------------
 # Non-Python static dead-guard detection (tree-sitter ancestor walk).
 #
@@ -17939,7 +17962,7 @@ class CodeParser:
         if (
             language == "python"
             and (child.start_point[0] + 1, child.start_point[1])
-            in _python_unreachable_call_positions(source)
+            in _python_dead_call_positions(source)
         ):
             return True
 
@@ -24887,7 +24910,7 @@ class CodeParser:
         """``TYPE_CHECKING`` wins: such an import never runs, even in a function."""
         if (
             (node.start_point[0] + 1, node.start_point[1])
-            in _python_unreachable_import_positions(source)
+            in _python_dead_import_positions(source)
         ):
             return IMPORT_CONTEXT_TYPE_ONLY
         current = node.parent

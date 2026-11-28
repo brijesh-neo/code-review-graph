@@ -63,6 +63,69 @@ def module_property_return_annotations(
     return properties
 
 
+def _native_static_ready(source: bytes) -> bool:
+    """Whether the native static passes read *source* as ``ast`` would.
+
+    ``ast`` positions count lines and UTF-8 bytes as tree-sitter does unless
+    the file holds a NUL, a byte order mark or a lone carriage return, and
+    its names equal the spelled ones only when the text is NFKC-normal.
+    """
+    import unicodedata
+
+    if b"\x00" in source or source.startswith(b"\xef\xbb\xbf"):
+        return False
+    if b"\r" in source and source.count(b"\r") != source.count(b"\r\n"):
+        return False
+    if source.isascii():
+        return True
+    try:
+        text = source.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return unicodedata.is_normalized("NFKC", text)
+
+
+def _native_local_names(local_names, _parameter_names):
+    return local_names
+
+
+def python_static_passes(root, source: bytes):
+    """The ``ast`` passes of one Python file: ``(dead calls, function scopes,
+    local names callback)``.
+
+    Computed from the native tree when it reads as ``ast`` would, else by
+    the legacy passes. Either way the dead import positions are left where
+    ``_python_import_context`` finds them for this same *source* object.
+    """
+    import crg_fast
+
+    from . import parser as legacy
+
+    native = legacy._PY_NATIVE_STATIC[0]
+    if native is not None and native[0] is source:
+        cached = _STATIC_SCOPES[0]
+        if cached is not None and cached[0] is source:
+            return native[1], cached[1], _native_local_names
+    found = (
+        crg_fast.python_static_passes(root) if _native_static_ready(source) else None
+    )
+    if found is None:
+        legacy._PY_NATIVE_STATIC[0] = None
+        _STATIC_SCOPES[0] = None
+        return (
+            legacy._python_unreachable_call_positions(source),
+            legacy._python_function_scope_bindings(source),
+            legacy._python_function_local_names,
+        )
+    calls, imports, scopes = found
+    legacy._PY_NATIVE_STATIC[0] = (source, calls, imports)
+    _STATIC_SCOPES[0] = (source, scopes)
+    return calls, scopes, _native_local_names
+
+
+_STATIC_SCOPES: list = [None]
+
+
 def collect_python_receiver_evidence(
     parser: CodeParser, root, file_path: str, source: bytes,
 ) -> tuple[dict[tuple[int, str], tuple[str, str]], list[EdgeInfo]]:
@@ -73,9 +136,6 @@ def collect_python_receiver_evidence(
         _PY_EXPR_RECEIVER_KEY,
         EdgeInfo,
         _PyReceiverContext,
-        _python_function_local_names,
-        _python_function_scope_bindings,
-        _python_unreachable_call_positions,
     )
 
     module_bindings: dict[str, set[str]] = {}
@@ -154,8 +214,9 @@ def collect_python_receiver_evidence(
 
     evidence: dict[tuple[int, str], tuple[str, str]] = {}
     property_read_edges: list[EdgeInfo] = []
-    unreachable_positions = _python_unreachable_call_positions(source)
-    function_scopes = _python_function_scope_bindings(source)
+    unreachable_positions, function_scopes, local_names = python_static_passes(
+        root, source,
+    )
 
     def bind_targets(
         left, value, type_node, env, class_fields, current_class,
@@ -216,7 +277,7 @@ def collect_python_receiver_evidence(
         typed_parameters=lambda node: parser._collect_function_typed_parameters(
             node, "python",
         ),
-        local_names=_python_function_local_names,
+        local_names=local_names,
         bind_targets=bind_targets,
         expression_class_evidence=expression_class_evidence,
         property_read=property_read,
@@ -359,7 +420,6 @@ def parse_python_rows(
 
     from .parser import (
         _is_test_function,
-        _python_unreachable_call_positions,
         normalize_file_path,
     )
 
@@ -405,7 +465,7 @@ def parse_python_rows(
     return crg_fast.python_extract_rows(
         root, file_path, file_hash, source.count(b"\n") + 1, test_file,
         import_map, defined_names, typed, evidence, property_reads,
-        _python_unreachable_call_positions(source), callbacks, parser._MAX_AST_DEPTH,
+        python_static_passes(root, source)[0], callbacks, parser._MAX_AST_DEPTH,
     )
 
 
