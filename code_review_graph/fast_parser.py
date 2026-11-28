@@ -218,38 +218,11 @@ def collect_python_receiver_evidence(
         root, source,
     )
 
-    def bind_targets(
-        left, value, type_node, env, class_fields, current_class,
-        instance_receiver_name, class_receiver_name,
-    ) -> None:
-        for name, path in parser._python_binding_targets(left):
-            bound = parser._python_binding_evidence(
-                value, type_node, path, context,
-                env, class_fields, current_class, instance_receiver_name,
-                class_receiver_name,
-            )
-            if bound is not None:
-                env[name] = bound
-
-    def expression_class_evidence(
-        expression, env, class_fields, current_class,
-        instance_receiver_name, class_receiver_name,
-    ):
-        return parser._python_expression_class_evidence(
-            expression, env, class_fields, current_class, context,
-            instance_receiver_name, class_receiver_name,
-        )
-
     def property_read(
-        owner_class: str, property_name: str, owner,
+        definition: tuple[str, str, str], property_name: str, owner,
         current_function: Optional[str], current_class: Optional[str],
         class_receiver_name: Optional[str], line: int,
     ) -> None:
-        definition = parser._python_property_definition(
-            owner_class, property_name, context,
-        )
-        if definition is None:
-            return
         if (
             owner is not None
             and owner.type == "identifier"
@@ -273,17 +246,19 @@ def collect_python_receiver_evidence(
         ))
 
     callbacks = SimpleNamespace(
-        class_fields=lambda node: parser._collect_python_class_fields(node, context),
         local_names=local_names,
-        bind_targets=bind_targets,
-        expression_class_evidence=expression_class_evidence,
         property_read=property_read,
-        expression_receiver_evidence=lambda node: (
-            parser._python_expression_receiver_evidence(node, context)
+        module_returns=parser._python_module_return_annotations,
+        property_definition=lambda owner_type, member: (
+            parser._python_property_definition(owner_type, member, context)
+        ),
+        class_identities=parser._python_module_class_identities,
+        dotted_module_file=lambda dotted: parser._resolve_module_to_file(
+            dotted, file_path, "python",
         ),
     )
     expression_evidence = crg_fast.python_receiver_walk(
-        root, module_env, callbacks, unreachable_positions, function_scopes,
+        root, module_env, callbacks, context, unreachable_positions, function_scopes,
         parser._MAX_AST_DEPTH, _PY_EXPR_RECEIVER_KEY, evidence,
     )
     for key, found in expression_evidence.items():

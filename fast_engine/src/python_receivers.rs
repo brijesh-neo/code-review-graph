@@ -1,15 +1,16 @@
 //! The tree walks of `CodeParser._collect_python_receiver_evidence`.
 //!
-//! The scope bookkeeping, the node dispatch and the pure-syntax checks run
-//! here. Whatever reads other files or the import resolver (binding evidence,
-//! class evidence, property definitions, import bindings) is still the Python
-//! code, called back with the same arguments at the same point of the walk, so
-//! the result is the one the Python walk builds.
+//! The scope bookkeeping, the node dispatch, binding and class evidence run
+//! here (see `py_evidence`). What reads other files (module return
+//! annotations, property definitions, class identities, module resolution)
+//! is still the Python code, called back with the same arguments, so the
+//! result is the one the Python walk builds.
 
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySet, PyString, PyTuple};
 
+use crate::py_evidence::{Ctx, Ev, Receivers, ScopeView};
 use crate::{Node, TreeData};
 use std::sync::Arc;
 
@@ -42,7 +43,7 @@ fn decode(bytes: &[u8]) -> String {
 
 /// Python's `str.strip()`: `char::is_whitespace` plus the four separators
 /// Python also counts as space.
-fn py_strip(text: &str) -> &str {
+pub(crate) fn py_strip(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
 
@@ -308,17 +309,19 @@ pub(crate) fn truthy(value: &Option<String>) -> bool {
     value.as_deref().is_some_and(|text| !text.is_empty())
 }
 
-impl<'py, 'a> Walk<'py, 'a> {
-    fn binding_args(&self, scope: &Scope<'py>) -> [Bound<'py, PyAny>; 5] {
-        [
-            scope.env.clone().into_any(),
-            scope.class_fields.clone().into_any(),
-            self.opt_str(&scope.current_class),
-            self.opt_str(&scope.instance_receiver),
-            self.opt_str(&scope.class_receiver),
-        ]
+impl<'py> Scope<'py> {
+    fn view(&self) -> ScopeView<'_, 'py> {
+        ScopeView {
+            env: Some(&self.env),
+            class_fields: Some(&self.class_fields),
+            current_class: self.current_class.as_deref(),
+            instance_receiver: self.instance_receiver.as_deref(),
+            class_receiver: self.class_receiver.as_deref(),
+        }
     }
+}
 
+impl<'py, 'a> Walk<'py, 'a> {
     /// `CodeParser._typed_bindings_from_node(node, "python")` of an
     /// assignment or typed parameter: its one binding, if any.
     pub(crate) fn python_typed_binding(&self, node: TsNode<'_>) -> Option<(String, String)> {
@@ -371,6 +374,9 @@ impl<'py, 'a> Walk<'py, 'a> {
         }
     }
 
+}
+
+impl<'py, 'a> Receivers<'py, 'a> {
     fn bind(
         &self,
         left: Option<TsNode<'_>>,
@@ -378,35 +384,17 @@ impl<'py, 'a> Walk<'py, 'a> {
         type_node: Option<TsNode<'_>>,
         scope: &Scope<'py>,
     ) -> PyResult<()> {
-        let [env, fields, class, inst, cls] = self.binding_args(scope);
-        let args = PyTuple::new(
-            self.py,
-            [
-                self.wrap_opt(left)?,
-                self.wrap_opt(value)?,
-                self.wrap_opt(type_node)?,
-                env,
-                fields,
-                class,
-                inst,
-                cls,
-            ],
-        )?;
-        self.call(intern!(self.py, "bind_targets"), args)?;
+        let view = scope.view();
+        for (name, path) in self.binding_targets(left) {
+            if let Some(bound) = self.binding_evidence(value, type_node, &path, &view)? {
+                scope.env.set_item(name, bound.to_py(self.py)?)?;
+            }
+        }
         Ok(())
     }
 
-    fn class_evidence(
-        &self,
-        expression: Option<TsNode<'_>>,
-        scope: &Scope<'py>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let [env, fields, class, inst, cls] = self.binding_args(scope);
-        let args = PyTuple::new(
-            self.py,
-            [self.wrap_opt(expression)?, env, fields, class, inst, cls],
-        )?;
-        self.call(intern!(self.py, "expression_class_evidence"), args)
+    fn class_evidence(&self, expression: Option<TsNode<'_>>, scope: &Scope<'py>) -> PyResult<Option<Ev>> {
+        self.expression_class_evidence(expression, &scope.view())
     }
 
     fn walk_children(
@@ -417,7 +405,7 @@ impl<'py, 'a> Walk<'py, 'a> {
         skip_leaves: bool,
         out: &Outputs<'py>,
     ) -> PyResult<()> {
-        for child in Self::children(node) {
+        for child in Walk::children(node) {
             if skip_leaves && child.child_count() == 0 {
                 continue;
             }
@@ -439,9 +427,10 @@ impl<'py, 'a> Walk<'py, 'a> {
         let py = self.py;
         match node.kind() {
             "class_definition" => {
-                let fields = self
-                    .call(intern!(py, "class_fields"), (self.wrap(node)?,))?
-                    .cast_into::<PyDict>()?;
+                let fields = PyDict::new(py);
+                for (name, found) in self.class_fields(node)? {
+                    fields.set_item(name, found.to_py(py)?)?;
+                }
                 let nested_class = match node.child_by_field_name("name") {
                     Some(name) => Some(self.text(name)),
                     None => scope.current_class.clone(),
@@ -554,27 +543,27 @@ impl<'py, 'a> Walk<'py, 'a> {
                 let owner = node.child_by_field_name("object");
                 let property = node.child_by_field_name("attribute");
                 let owner_evidence = self.class_evidence(owner, scope)?;
-                if !Self::is_attribute_store_target(node) {
+                if !Walk::is_attribute_store_target(node) {
                     let start = node.start_position();
                     let line = start.row + 1;
-                    if !out.unreachable.contains((line, start.column))?
-                        && !owner_evidence.is_none()
-                        && owner_evidence.get_item(0)?.eq("class")?
-                    {
-                        if let Some(property) = property {
-                            let args = PyTuple::new(
-                                py,
-                                [
-                                    owner_evidence.get_item(1)?,
-                                    PyString::new(py, &self.text(property)).into_any(),
-                                    self.wrap_opt(owner)?,
-                                    self.opt_str(&scope.current_function),
-                                    self.opt_str(&scope.current_class),
-                                    self.opt_str(&scope.class_receiver),
-                                    line.into_pyobject(py)?.into_any(),
-                                ],
-                            )?;
-                            self.call(intern!(py, "property_read"), args)?;
+                    if let (Some(Ev::Class(owner_class)), Some(property)) = (owner_evidence, property) {
+                        if !out.unreachable.contains((line, start.column))? {
+                            let name = self.text(property);
+                            if let Some(definition) = self.property_definition(&owner_class, &name)? {
+                                let args = PyTuple::new(
+                                    py,
+                                    [
+                                        definition.into_pyobject(py)?.into_any(),
+                                        PyString::new(py, &name).into_any(),
+                                        self.wrap_opt(owner)?,
+                                        self.opt_str(&scope.current_function),
+                                        self.opt_str(&scope.current_class),
+                                        self.opt_str(&scope.class_receiver),
+                                        line.into_pyobject(py)?.into_any(),
+                                    ],
+                                )?;
+                                self.call(intern!(py, "property_read"), args)?;
+                            }
                         }
                     }
                 }
@@ -593,8 +582,7 @@ impl<'py, 'a> Walk<'py, 'a> {
                     out.evidence.set_item((line, receiver), found)?;
                 } else if truthy(&method) {
                     let method = method.unwrap();
-                    let mut constructed =
-                        self.call(intern!(py, "expression_receiver_evidence"), (self.wrap(node)?,))?;
+                    let mut constructed = self.expression_receiver_evidence(node)?;
                     if constructed.is_none() {
                         let receiver_node = node
                             .child_by_field_name("function")
@@ -602,7 +590,7 @@ impl<'py, 'a> Walk<'py, 'a> {
                             .and_then(|callee| callee.child_by_field_name("object"));
                         constructed = self.class_evidence(receiver_node, scope)?;
                     }
-                    if !constructed.is_none() {
+                    if let Some(constructed) = constructed {
                         let key = (line, format!("{}{}", out.expr_key, method));
                         let list = match out.expression_evidence.get_item(&key)? {
                             Some(list) => list.cast_into::<PyList>()?,
@@ -612,7 +600,7 @@ impl<'py, 'a> Walk<'py, 'a> {
                                 list
                             }
                         };
-                        list.append(constructed)?;
+                        list.append(constructed.to_py(py)?)?;
                     }
                 }
             }
@@ -632,6 +620,7 @@ pub fn python_receiver_walk<'py>(
     root: &Bound<'py, Node>,
     module_env: Bound<'py, PyDict>,
     callbacks: Bound<'py, PyAny>,
+    context: Bound<'py, PyAny>,
     unreachable: Bound<'py, PyAny>,
     function_scopes: Bound<'py, PyAny>,
     max_depth: usize,
@@ -642,6 +631,7 @@ pub fn python_receiver_walk<'py>(
     let tree = &node.tree;
     let source = tree.source.bind(py).as_bytes();
     let walk = Walk { py, tree, source, callbacks, max_depth };
+    let walk = Receivers::new(walk, Ctx::from_py(&context)?);
     let out = Outputs {
         evidence,
         expression_evidence: PyDict::new(py),
