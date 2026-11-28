@@ -174,6 +174,42 @@ impl Codec {
         Cow::Borrowed(value)
     }
 
+    /// [`Codec::strip`] that writes a changed value into *out* instead of a
+    /// new allocation.
+    pub fn strip_to<'a>(&self, value: &'a str, out: &'a mut String) -> &'a str {
+        let Some(first) = value.chars().next() else { return value };
+        if first.is_ascii() && is_json_first(first as u8) {
+            return match self.strip_json(value) {
+                Cow::Borrowed(same) => same,
+                Cow::Owned(changed) => {
+                    *out = changed;
+                    out.as_str()
+                }
+            };
+        }
+        if !self.leads.contains(&first) {
+            return value;
+        }
+        for prefix in &self.prefixes {
+            if let Some(rest) = value.strip_prefix(prefix.as_str()) {
+                out.clear();
+                out.push_str("./");
+                out.push_str(rest);
+                return out.as_str();
+            }
+        }
+        if self.roots.iter().any(|root| root == value) {
+            return ".";
+        }
+        if looks_relative(value) {
+            out.clear();
+            out.push('!');
+            out.push_str(value);
+            return out.as_str();
+        }
+        value
+    }
+
     /// `PathCodec.strip_json`: `_json_inbound.sub(...)`.
     pub fn strip_json<'a>(&self, value: &'a str) -> Cow<'a, str> {
         if !value.contains("\".")
@@ -241,6 +277,13 @@ impl Paths {
         match &self.0 {
             Some(codec) => codec.restore(value),
             None => Cow::Borrowed(value),
+        }
+    }
+
+    pub fn strip_to<'a>(&self, value: &'a str, out: &'a mut String) -> &'a str {
+        match &self.0 {
+            Some(codec) => codec.strip_to(value, out),
+            None => value,
         }
     }
 

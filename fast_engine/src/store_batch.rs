@@ -16,6 +16,7 @@
 //! rest. All of a file's reads run before any of its writes, so a file the
 //! job hands back has written nothing.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -476,6 +477,9 @@ fn resolve_endpoints(
         }
         let candidates = &cache[endpoint.as_str()];
         let replaced = if candidates.len() == 1 {
+            if candidates[0] == *endpoint {
+                continue;
+            }
             candidates[0].clone()
         } else if called == Some(index) {
             draft.extra = ambiguous_extra(&draft.extra, endpoint, candidates)?;
@@ -493,12 +497,12 @@ fn resolve_endpoints(
 }
 
 /// The confidence, tier and source offset `_insert_edges` reads from an extra.
-fn edge_scores(extra: &Extra) -> R<(f64, String, Option<i64>)> {
+fn edge_scores(extra: &Extra) -> R<(f64, Cow<'static, str>, Option<i64>)> {
     let dict = match extra {
         Extra::Text(text)
             if text == "{}" || !(text.contains("confidence") || text.contains("source_offset")) =>
         {
-            return Ok((1.0, "EXTRACTED".to_string(), None));
+            return Ok((1.0, Cow::Borrowed("EXTRACTED"), None));
         }
         _ => extra.dict()?,
     };
@@ -510,8 +514,8 @@ fn edge_scores(extra: &Extra) -> R<(f64, String, Option<i64>)> {
         Some(_) => return Err(Fail::Back),
     };
     let tier = match dict.get("confidence_tier") {
-        None => "EXTRACTED".to_string(),
-        Some(Value::Str(s)) => s.clone(),
+        None => Cow::Borrowed("EXTRACTED"),
+        Some(Value::Str(s)) => Cow::Owned(s.clone()),
         Some(_) => return Err(Fail::Back),
     };
     let offset = match dict.get("source_offset") {
@@ -549,7 +553,8 @@ struct EdgeRow {
     draft: Draft,
     extra_text: String,
     confidence: f64,
-    tier: String,
+    tier: Cow<'static, str>,
+    offset: Option<i64>,
 }
 
 struct Plan {
@@ -559,7 +564,7 @@ struct Plan {
 }
 
 /// Everything one file writes, read before it writes anything.
-fn plan_file(file: &FileRows, stem: &str, lookups: &Lookups<'_>) -> R<Plan> {
+fn plan_file(file: &mut FileRows, stem: &str, lookups: &Lookups<'_>) -> R<Plan> {
     let normalized = file.path.as_str();
     if normalized.contains("::") || normalized.ends_with(':')
         || file.nodes.iter().any(|node| node.file_path != normalized)
@@ -583,45 +588,61 @@ fn plan_file(file: &FileRows, stem: &str, lookups: &Lookups<'_>) -> R<Plan> {
     let local_prefix = format!("{normalized}::");
     let mut cache: HashMap<String, Vec<String>> = HashMap::default();
     let mut edges: Vec<EdgeRow> = Vec::with_capacity(file.edges.len());
-    let mut sites: HashMap<(String, String, String, String, i64, Option<i64>), usize> =
-        HashMap::default();
     let mut foreign_edges = false;
-    for edge in &file.edges {
-        let extra = Extra::Text(edge.extra.clone());
-        let mut draft = Draft {
-            kind: edge.kind.clone(), source: edge.source.clone(), target: edge.target.clone(),
-            file_path: edge.file_path.clone(), line: edge.line, extra,
+    // The writer reads the nodes, path and hash; the edges move into the rows.
+    for edge in std::mem::take(&mut file.edges) {
+        let mut extra = Extra::Text(edge.extra);
+        let aligned = if collisions.is_empty() {
+            None
+        } else {
+            align(&edge.kind, &edge.source, &edge.target, edge.line, &extra, &collisions)?
         };
-        if !collisions.is_empty()
-            && let Some((source, target, extra)) =
-                align(&edge.kind, &edge.source, &edge.target, edge.line, &draft.extra, &collisions)?
-        {
-            draft.source = source;
-            draft.target = target;
-            if let Some(extra) = extra {
-                draft.extra = extra;
+        let (source, target) = match aligned {
+            Some((source, target, aligned_extra)) => {
+                if let Some(aligned_extra) = aligned_extra {
+                    extra = aligned_extra;
+                }
+                (source, target)
             }
-        }
+            None => (edge.source, edge.target),
+        };
+        let mut draft = Draft {
+            kind: edge.kind, source, target, file_path: edge.file_path, line: edge.line, extra,
+        };
         resolve_endpoints(&mut draft, &local_prefix, &mut cache, lookups)?;
         foreign_edges |= draft.file_path != normalized;
         let (confidence, tier, offset) = edge_scores(&draft.extra)?;
-        let extra_text = match &draft.extra {
-            Extra::Text(text) => text.clone(),
+        let extra_text = match std::mem::replace(&mut draft.extra, Extra::Text(String::new())) {
+            Extra::Text(text) => text,
             Extra::Dict(dict) if dict.items.is_empty() => "{}".to_string(),
-            Extra::Dict(dict) => pyjson::dumps_dict(dict, false),
+            Extra::Dict(dict) => pyjson::dumps_dict(&dict, false),
         };
-        let site = (
-            draft.kind.clone(), draft.source.clone(), draft.target.clone(),
-            draft.file_path.clone(), draft.line, offset,
-        );
-        let row = EdgeRow { draft, extra_text, confidence, tier };
-        match sites.get(&site) {
-            Some(&at) => edges[at] = row,
-            None => {
-                sites.insert(site, edges.len());
-                edges.push(row);
+        edges.push(EdgeRow { draft, extra_text, confidence, tier, offset });
+    }
+    // One row per call site: the last edge at a site wins, in the position
+    // the site was first seen.
+    let mut order: Vec<usize> = Vec::with_capacity(edges.len());
+    {
+        let mut sites: HashMap<(&str, &str, &str, &str, i64, Option<i64>), usize> =
+            HashMap::default();
+        for (at, row) in edges.iter().enumerate() {
+            let d = &row.draft;
+            let site = (
+                d.kind.as_str(), d.source.as_str(), d.target.as_str(), d.file_path.as_str(),
+                d.line, row.offset,
+            );
+            match sites.get(&site) {
+                Some(&slot) => order[slot] = at,
+                None => {
+                    sites.insert(site, order.len());
+                    order.push(at);
+                }
             }
         }
+    }
+    if order.len() != edges.len() {
+        let mut taken: Vec<Option<EdgeRow>> = edges.into_iter().map(Some).collect();
+        edges = order.iter().filter_map(|&at| taken[at].take()).collect();
     }
     Ok(Plan { nodes, edges, foreign_edges })
 }
@@ -634,56 +655,66 @@ struct Writer<'p> {
 }
 
 impl Writer<'_> {
-    fn text(&self, stmt: &Stmt, index: i32, value: &str) -> Result<(), String> {
-        stmt.bind_text(index, &self.paths.strip(value))
+    /// Binds the stored form of *value* without a copy. A changed value is
+    /// written into this parameter's own buffer, which nothing touches again
+    /// until the row is stepped.
+    fn text(&self, bufs: &mut [String], stmt: &Stmt, index: i32, value: &str) -> Result<(), String> {
+        let stored = self.paths.strip_to(value, &mut bufs[index as usize]);
+        // SAFETY: *stored* is *value* (alive for the whole write) or its
+        // parameter's buffer, and every text parameter is rebound per row.
+        unsafe { stmt.bind_text_static(index, stored) }
     }
 
-    fn opt(&self, stmt: &Stmt, index: i32, value: Option<&str>) -> Result<(), String> {
+    fn opt(
+        &self, bufs: &mut [String], stmt: &Stmt, index: i32, value: Option<&str>,
+    ) -> Result<(), String> {
         match value {
-            Some(value) => self.text(stmt, index, value),
+            Some(value) => self.text(bufs, stmt, index, value),
             None => stmt.bind_null(index),
         }
     }
 
     fn write(&self, file: &FileRows, plan: &Plan, delete_edges: bool) -> Result<(), String> {
+        let mut bufs: Vec<String> = vec![String::new(); 19];
+        let b = bufs.as_mut_slice();
         if delete_edges {
-            self.text(&self.delete_edges, 1, &file.path)?;
+            self.text(b, &self.delete_edges, 1, &file.path)?;
             self.delete_edges.run()?;
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let s = &self.upsert;
         for (node, row) in file.nodes.iter().zip(&plan.nodes) {
-            self.text(s, 1, &node.kind)?;
-            self.text(s, 2, &node.name)?;
-            self.text(s, 3, &row.qualified)?;
-            self.text(s, 4, &node.file_path)?;
+            self.text(b, s, 1, &node.kind)?;
+            self.text(b, s, 2, &node.name)?;
+            self.text(b, s, 3, &row.qualified)?;
+            self.text(b, s, 4, &node.file_path)?;
             s.bind_i64(5, node.line_start)?;
             s.bind_i64(6, node.line_end)?;
-            self.text(s, 7, &node.language)?;
-            self.opt(s, 8, node.parent_name.as_deref())?;
-            self.opt(s, 9, node.params.as_deref())?;
-            self.opt(s, 10, node.return_type.as_deref())?;
-            self.opt(s, 11, node.modifiers.as_deref())?;
+            self.text(b, s, 7, &node.language)?;
+            self.opt(b, s, 8, node.parent_name.as_deref())?;
+            self.opt(b, s, 9, node.params.as_deref())?;
+            self.opt(b, s, 10, node.return_type.as_deref())?;
+            self.opt(b, s, 11, node.modifiers.as_deref())?;
             s.bind_i64(12, i64::from(node.is_test))?;
-            self.text(s, 13, &file.hash)?;
-            self.text(s, 14, &node.extra)?;
-            self.text(s, 15, &row.symbol)?;
-            self.opt(s, 16, row.docstring.as_deref())?;
-            self.text(s, 17, &row.tokens)?;
+            self.text(b, s, 13, &file.hash)?;
+            self.text(b, s, 14, &node.extra)?;
+            self.text(b, s, 15, &row.symbol)?;
+            self.opt(b, s, 16, row.docstring.as_deref())?;
+            self.text(b, s, 17, &row.tokens)?;
             s.bind_f64(18, now)?;
             s.run()?;
         }
         let s = &self.insert;
         for row in &plan.edges {
             let d = &row.draft;
-            self.text(s, 1, &d.kind)?;
-            self.text(s, 2, &d.source)?;
-            self.text(s, 3, &d.target)?;
-            self.text(s, 4, &d.file_path)?;
+            self.text(b, s, 1, &d.kind)?;
+            self.text(b, s, 2, &d.source)?;
+            self.text(b, s, 3, &d.target)?;
+            self.text(b, s, 4, &d.file_path)?;
             s.bind_i64(5, d.line)?;
-            self.text(s, 6, &row.extra_text)?;
+            self.text(b, s, 6, &row.extra_text)?;
             s.bind_f64(7, row.confidence)?;
-            self.text(s, 8, &row.tier)?;
+            self.text(b, s, 8, &row.tier)?;
             s.bind_f64(9, now)?;
             s.run()?;
         }
@@ -749,11 +780,11 @@ impl FreshStore {
                 let mut stored = 0;
                 for (blob, stem) in blobs.iter().zip(&stems) {
                     let Some(blob) = blob else { break };
-                    let Ok(file) = rows::decode(blob) else { break };
+                    let Ok(mut file) = rows::decode(blob) else { break };
                     if state.known.contains(&file.path) {
                         break;
                     }
-                    let plan = match plan_file(&file, stem, &lookups) {
+                    let plan = match plan_file(&mut file, stem, &lookups) {
                         Ok(plan) => plan,
                         Err(Fail::Back) => break,
                         Err(error) => return Err(error),

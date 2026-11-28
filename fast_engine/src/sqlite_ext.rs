@@ -138,6 +138,19 @@ impl Stmt {
         self.check(rc)
     }
 
+    /// Binds *value* without a copy (SQLITE_STATIC).
+    ///
+    /// # Safety
+    /// The bytes must stay alive and unchanged until the statement is next
+    /// stepped and reset, and every such parameter rebound before a later step.
+    pub unsafe fn bind_text_static(&self, index: c_int, value: &str) -> Result<(), String> {
+        let rc = unsafe {
+            ffi::sqlite3_bind_text(self.raw, index, value.as_ptr().cast(), value.len() as c_int,
+                                   ffi::SQLITE_STATIC())
+        };
+        self.check(rc)
+    }
+
     pub fn bind_i64(&self, index: c_int, value: i64) -> Result<(), String> {
         self.check(unsafe { ffi::sqlite3_bind_int64(self.raw, index, value) })
     }
