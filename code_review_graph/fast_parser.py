@@ -21,6 +21,16 @@ def is_fast_node(node) -> bool:
     return type(node).__module__ == "crg_fast"
 
 
+def is_fast_parser(parser: CodeParser) -> bool:
+    """Whether *parser* parses Python with the native engine."""
+    from .parser import fast_engine_enabled
+
+    if not fast_engine_enabled():
+        return False
+    ts_parser = parser._get_parser("python")
+    return ts_parser is not None and type(ts_parser).__module__ == "crg_fast"
+
+
 def module_property_return_annotations(
     parser: CodeParser, root,
 ) -> dict[tuple[str, str], str]:
@@ -326,3 +336,105 @@ def extract_from_tree(
         enclosing_class, enclosing_func, import_map, defined_names, depth,
         go_receiver_bindings, parser._MAX_AST_DEPTH,
     )
+
+
+def _is_databricks_notebook(source: bytes) -> bool:
+    first_newline = source.find(b"\n")
+    first_line = source[:first_newline] if first_newline != -1 else source
+    return first_line.rstrip(b"\r") == b"# Databricks notebook source"
+
+
+def parse_python_rows(
+    parser: CodeParser, path, source: bytes, file_hash: str,
+) -> Optional[bytes]:
+    """``CodeParser.parse_bytes`` of a ``.py`` file as one ``rows`` blob.
+
+    Returns None when the file takes a path the native extraction does not
+    cover (a Databricks notebook export, no Python grammar); the caller
+    parses it the legacy way.
+    """
+    import json
+
+    import crg_fast
+
+    from .parser import (
+        _is_test_function,
+        _python_unreachable_call_positions,
+        normalize_file_path,
+    )
+
+    if _is_databricks_notebook(source):
+        return None
+    ts_parser = parser._get_parser("python")
+    if not ts_parser:
+        return None
+    tree = parser._python_tree(ts_parser, source)
+    root = tree.root_node
+    file_path = normalize_file_path(path)
+    test_file = parser._is_test_path(file_path)
+    import_map, defined_names = parser._collect_file_scope(root, "python", source, file_path)
+    parser._index_ambiguous_method_scopes(root, "python", import_map)
+    parser._expand_python_star_imports(root, file_path, import_map)
+    typed = parser._collect_typed_call_targets(
+        root, "python", file_path, import_map, defined_names,
+    )
+    evidence, property_edges = parser._collect_python_receiver_evidence(
+        root, file_path, source,
+    )
+    property_reads = [
+        (edge.source, edge.target, edge.line, json.dumps(edge.extra))
+        for edge in property_edges
+    ]
+
+    def imports(node) -> list[tuple[str, int, str]]:
+        found: list[EdgeInfo] = []
+        parser._extract_imports(node, "python", source, file_path, found)
+        return [(edge.target, edge.line, json.dumps(edge.extra)) for edge in found]
+
+    callbacks = SimpleNamespace(
+        resolve=lambda name: parser._resolve_call_target(
+            name, file_path, "python", import_map, defined_names,
+        ),
+        imports=imports,
+        reexport=parser._python_reexport_origin,
+        is_test=lambda name, decorators: _is_test_function(
+            name, file_path, decorators, repo_root=parser._repo_root,
+        ),
+        docstring=lambda node: parser._get_docstring_summary(node, "python"),
+    )
+    return crg_fast.python_extract_rows(
+        root, file_path, file_hash, source.count(b"\n") + 1, test_file,
+        import_map, defined_names, typed, evidence, property_reads,
+        _python_unreachable_call_positions(source), callbacks, parser._MAX_AST_DEPTH,
+    )
+
+
+def rows_to_infos(blob: bytes) -> tuple[str, str, list, list]:
+    """Decode a ``rows`` blob back into ``NodeInfo`` and ``EdgeInfo`` lists."""
+    import json
+
+    import crg_fast
+
+    from .parser import EdgeInfo, NodeInfo
+
+    path, file_hash, node_rows, edge_rows = crg_fast.decode_rows(blob)
+    nodes = [
+        NodeInfo(
+            kind=kind, name=name, file_path=file_path, line_start=line_start,
+            line_end=line_end, language=language, parent_name=parent_name,
+            params=params, return_type=return_type, modifiers=modifiers,
+            is_test=is_test, extra=json.loads(extra), identity_name=identity_name,
+        )
+        for (
+            kind, name, file_path, line_start, line_end, language, parent_name,
+            params, return_type, modifiers, is_test, extra, identity_name,
+        ) in node_rows
+    ]
+    edges = [
+        EdgeInfo(
+            kind=kind, source=source, target=target, file_path=file_path,
+            line=line, extra=json.loads(extra),
+        )
+        for kind, source, target, file_path, line, extra in edge_rows
+    ]
+    return path, file_hash, nodes, edges

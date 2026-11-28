@@ -3153,7 +3153,13 @@ def _parse_single_file(
                 from .parser import use_parser_probe_record
 
                 use_parser_probe_record(Path(summary_dir).parent / _PARSER_PROBE_RECORD_NAME)
-        nodes, edges = parser.parse_bytes(abs_path, raw)
+        blob = _python_rows_blob(parser, abs_path, raw, fhash)
+        if blob is not None:
+            from .fast_parser import rows_to_infos
+
+            _, _, nodes, edges = rows_to_infos(blob)
+        else:
+            nodes, edges = parser.parse_bytes(abs_path, raw)
         if summary_dir is not None:
             _save_build_summary(
                 parser, abs_path, raw, fhash, Path(summary_dir), fingerprint, nodes, edges,
@@ -3161,6 +3167,48 @@ def _parse_single_file(
         return (rel_path, nodes, edges, None, fhash)
     except Exception as e:
         return (rel_path, [], [], str(e), "")
+
+
+def _python_rows_blob(parser: Any, abs_path: Path, raw: bytes, fhash: str) -> bytes | None:
+    """The native ``rows`` blob of a ``.py`` file, or None to parse it the legacy way.
+
+    Only under ``CRG_FAST_ENGINE`` with ``crg_fast`` installed; the blob holds
+    exactly the rows ``parse_bytes`` returns for the same bytes.
+    """
+    if not abs_path.name.endswith(".py"):
+        return None
+    from .fast_parser import is_fast_parser, parse_python_rows
+    from .parser import CodeParser as _CodeParser
+
+    if (
+        not isinstance(parser, _CodeParser)
+        or not is_fast_parser(parser)
+        or parser.detect_language(abs_path, raw) != "python"
+    ):
+        return None
+
+    return parse_python_rows(parser, abs_path, raw, fhash)
+
+
+def parse_single_file_rows(args: tuple[str, ...]) -> tuple[str, str, bytes | None, str | None]:
+    """Parse one ``.py`` file in a worker and return ``(rel_path, hash, blob, error)``.
+
+    *blob* is the ``rows`` encoding of the file (see ``fast_engine/src/rows.rs``)
+    for the native store; it is None when the file needs the legacy parser.
+    """
+    rel_path, repo_root_str = args[0], args[1]
+    abs_path = Path(repo_root_str) / rel_path
+    try:
+        raw = abs_path.read_bytes()
+        fhash = hashlib.sha256(raw).hexdigest()
+        parser = getattr(_PARSE_WORKER_STATE, "parser", None)
+        if parser is None or getattr(_PARSE_WORKER_STATE, "repo_root", None) != repo_root_str:
+            parser = _get_code_parser_cls()(Path(repo_root_str))
+            _PARSE_WORKER_STATE.parser = parser
+            _PARSE_WORKER_STATE.repo_root = repo_root_str
+        return (rel_path, fhash, _python_rows_blob(parser, abs_path, raw, fhash), None)
+    except Exception as e:
+        return (rel_path, "", None, str(e))
 
 
 def _save_build_summary(

@@ -25,7 +25,7 @@ fn push_u16(out: &mut String, unit: u32) {
 }
 
 /// `c_encode_basestring_ascii`: printable ASCII as is, the rest escaped.
-fn push_str(out: &mut String, text: &str) {
+pub(crate) fn push_str(out: &mut String, text: &str) {
     out.push('"');
     for c in text.chars() {
         match c {

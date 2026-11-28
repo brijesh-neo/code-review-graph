@@ -33,6 +33,7 @@ mod communities;
 mod flows;
 mod leiden;
 mod entry_points;
+mod py_extract;
 #[allow(dead_code)]
 mod rows;
 
@@ -363,5 +364,7 @@ fn crg_fast(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(entry_points::stage_entry_scan, module)?)?;
     module.add_function(wrap_pyfunction!(entry_points::take_entry_scan, module)?)?;
     module.add_function(wrap_pyfunction!(flows::take_flow_trace, module)?)?;
+    module.add_function(wrap_pyfunction!(py_extract::python_extract_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(py_extract::decode_rows, module)?)?;
     Ok(())
 }
