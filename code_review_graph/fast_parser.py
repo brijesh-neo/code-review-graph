@@ -408,7 +408,7 @@ def parse_python_rows(
     file_path = normalize_file_path(path)
     test_file = parser._is_test_path(file_path)
     import_map, defined_names = parser._collect_file_scope(root, "python", source, file_path)
-    parser._index_ambiguous_method_scopes(root, "python", import_map)
+    crg_fast.python_ambiguous_method_scopes(root, import_map)
     parser._expand_python_star_imports(root, file_path, import_map)
     typed = parser._collect_typed_call_targets(
         root, "python", file_path, import_map, defined_names,

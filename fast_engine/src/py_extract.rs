@@ -1114,3 +1114,60 @@ pub fn decode_rows<'py>(py: Python<'py>, blob: &[u8]) -> PyResult<Bound<'py, PyT
         nodes.into_any(), edges.into_any(),
     ])
 }
+
+const SCOPE_FREE_TYPES: &[&str] = &[
+    "expression_statement", "return_statement", "raise_statement", "assert_statement",
+    "delete_statement", "decorator", "parameters", "argument_list", "comment",
+];
+
+/// `CodeParser._index_ambiguous_method_scopes` for Python: the full scope of
+/// every method whose leaf class name belongs to more than one class,
+/// inserted into `import_map` in the same order.
+#[pyfunction]
+pub fn python_ambiguous_method_scopes<'py>(
+    py: Python<'py>,
+    root: &Bound<'py, Node>,
+    import_map: &Bound<'py, PyDict>,
+) -> PyResult<()> {
+    let node = root.get();
+    let source = node.tree.source.bind(py).as_bytes();
+    let ts = unsafe { TsNode::from_raw(node.raw.0) };
+    let mut scopes: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut methods: Vec<(usize, String)> = Vec::new();
+    let mut pending: Vec<(TsNode<'_>, String)> = vec![(ts, String::new())];
+    while let Some((node, mut scope)) = pending.pop() {
+        let kind = node.kind();
+        if kind == "class_definition" {
+            let name = children(node).into_iter().find(|c| NAME_TYPES.contains(&c.kind())).map(
+                |c| {
+                    let end = c.end_byte().min(source.len());
+                    let start = c.start_byte().min(end);
+                    String::from_utf8_lossy(&source[start..end]).into_owned()
+                },
+            );
+            if let Some(name) = name.filter(|n| !n.is_empty()) {
+                scope = if scope.is_empty() { name.clone() } else { format!("{scope}.{name}") };
+                scopes.entry(name).or_default().insert(scope.clone());
+            }
+        }
+        if kind == "function_definition" && !scope.is_empty() {
+            methods.push((node.id(), scope.clone()));
+        } else if SCOPE_FREE_TYPES.contains(&kind) && !node.has_error() {
+            continue;
+        }
+        let mut cursor = node.walk();
+        let named: Vec<_> = node.named_children(&mut cursor).collect();
+        for child in named.into_iter().rev() {
+            if child.child_count() > 0 {
+                pending.push((child, scope.clone()));
+            }
+        }
+    }
+    for (id, scope) in methods {
+        let leaf = scope.rsplit('.').next().unwrap_or("");
+        if scopes.get(leaf).is_some_and(|s| s.len() > 1) {
+            import_map.set_item(format!("{METHOD_SCOPE_KEY}{id}"), scope)?;
+        }
+    }
+    Ok(())
+}

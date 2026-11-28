@@ -368,6 +368,7 @@ fn crg_fast(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(flows::take_flow_trace, module)?)?;
     module.add_function(wrap_pyfunction!(py_extract::python_extract_rows, module)?)?;
     module.add_function(wrap_pyfunction!(py_extract::decode_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(py_extract::python_ambiguous_method_scopes, module)?)?;
     module.add_function(wrap_pyfunction!(py_static::python_static_passes, module)?)?;
     Ok(())
 }
