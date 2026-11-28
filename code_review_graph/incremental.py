@@ -185,6 +185,24 @@ _CSHARP_PENDING_METADATA_KEY = "csharp_identity_pending_files"
 NESTED_SCOPE_IDENTITY_VERSION = "1"
 _NESTED_SCOPE_METADATA_KEY = "nested_scope_identity_version"
 _NESTED_SCOPE_PENDING_KEY = "nested_scope_identity_pending_files"
+# Which extraction engine wrote the graph. The native engine's rows may differ
+# from the legacy parser's (they gain edges, never lose any), so a graph is
+# rebuilt once when the engine that runs is not the one that built it. A graph
+# without the key was built by the legacy engine. Set the native version when
+# its output first differs from the legacy one, and bump it when it changes;
+# None means the native engine stores the legacy graph.
+FAST_EXTRACTION_VERSION: str | None = None
+_EXTRACTION_ENGINE_KEY = "extraction_engine"
+_LEGACY_EXTRACTION_ENGINE = "legacy"
+
+
+def _running_extraction_engine() -> str:
+    """The engine this process extracts with, as stored under the key."""
+    from .parser import fast_engine_enabled
+
+    if FAST_EXTRACTION_VERSION is not None and fast_engine_enabled():
+        return f"fast:{FAST_EXTRACTION_VERSION}"
+    return _LEGACY_EXTRACTION_ENGINE
 # Python, C++ and Julia keep their own nested spellings; Ruby already took the
 # chain (#1087) and C# has its own gate above.
 _NESTED_SCOPE_UNCHANGED_LANGUAGES = ("python", "cpp", "julia", "ruby", "csharp")
@@ -3525,6 +3543,7 @@ def full_build(
     # A failed file holds no rows, so nothing of the old nested scope remains.
     store.set_metadata(_NESTED_SCOPE_METADATA_KEY, NESTED_SCOPE_IDENTITY_VERSION)
     store.set_metadata(_NESTED_SCOPE_PENDING_KEY, "[]")
+    store.set_metadata(_EXTRACTION_ENGINE_KEY, _running_extraction_engine())
     # Record the attempted C# format and retry only failed files. Holding the
     # entire version gate open for one bad file repeats a full build (#944).
     store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
@@ -4510,8 +4529,17 @@ def incremental_update(
         and store.get_metadata(_CPP_IDENTITY_METADATA_KEY) != CPP_IDENTITY_VERSION
         and store.has_nodes_for_language("cpp")
     )
-    if moved_from or cpp_rebuild:
-        if moved_from:
+    engine_rebuild = not moved_from and not cpp_rebuild and (
+        (store.get_metadata(_EXTRACTION_ENGINE_KEY) or _LEGACY_EXTRACTION_ENGINE)
+        != _running_extraction_engine()
+        and store.has_nodes()
+    )
+    if moved_from or cpp_rebuild or engine_rebuild:
+        if engine_rebuild:
+            logger.info(
+                "The graph was built by another extraction engine; rebuilding it once",
+            )
+        elif moved_from:
             # Copied from another checkout: ``extra`` JSON still names its root,
             # so an incremental pass would keep edges resolved against that tree.
             logger.info(
