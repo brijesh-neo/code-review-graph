@@ -11,7 +11,10 @@ from code_review_graph.parser import CodeParser, NodeInfo
 
 
 @pytest.fixture
-def legacy_repo(tmp_path):
+def legacy_repo(tmp_path, monkeypatch):
+    # The cases count calls to ``CodeParser.parse_bytes``; the native engine
+    # (CRG_FAST_ENGINE) extracts Python files without it.
+    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
     repo = tmp_path / "repo"
     repo.mkdir()
     for index in range(8):
