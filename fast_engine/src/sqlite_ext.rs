@@ -66,8 +66,14 @@ unsafe extern "C" fn crg_run(
         match job(db) {
             Ok(value) => ffi::sqlite3_result_int64(ctx, value),
             Err(message) => {
+                // Keep the failing statement's code, so Python raises the same
+                // exception class (a constraint is IntegrityError) as its own write.
+                let code = ffi::sqlite3_extended_errcode(db);
                 let bytes = message.as_bytes();
                 ffi::sqlite3_result_error(ctx, bytes.as_ptr().cast(), bytes.len() as c_int);
+                if !matches!(code & 0xff, ffi::SQLITE_OK | ffi::SQLITE_ROW | ffi::SQLITE_DONE) {
+                    ffi::sqlite3_result_error_code(ctx, code);
+                }
             }
         }
     }

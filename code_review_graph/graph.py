@@ -2422,6 +2422,8 @@ class GraphStore:
 
     def _replace_file_edges(self, normalized: str, edges: list[EdgeInfo]) -> None:
         """Replace one file's edges. Must be called inside an open transaction."""
+        if self._native_replace(normalized, None, edges, ""):
+            return
         # The edges come from a fresh parse and name base identities; align
         # them with the collision identities this file's rows already hold.
         stored = self._conn.execute(
@@ -2466,6 +2468,53 @@ class GraphStore:
             self._invalidate_cache()
         return cursor.rowcount
 
+    def _native_replace(
+        self, normalized: str, nodes: list[NodeInfo] | None, edges: list[EdgeInfo], fhash: str,
+    ) -> bool:
+        """:meth:`_replace_file_data` (or, with *nodes* None,
+        :meth:`_replace_file_edges`) as one native job, with the same bulk
+        bookkeeping. False when the job cannot store the file exactly as
+        Python would; it has then written nothing.
+        """
+        if not self._native_sql:
+            return False
+        try:
+            import crg_fast
+        except ImportError:
+            return False
+        if not hasattr(crg_fast, "stage_store_file"):
+            return False
+        if type(edges) is not list or (nodes is not None and type(nodes) is not list):
+            return False
+        blob = crg_fast.file_rows_blob(normalized, nodes or [], edges, fhash)
+        if blob is None:
+            return False
+        bulk_files = self._bulk_edge_files
+        delete_edges = bulk_files is None or normalized in bulk_files
+        codec = self._codec_fields()
+        if nodes is None:
+            token = crg_fast.stage_store_edges(blob, codec, delete_edges)
+        else:
+            token = crg_fast.stage_store_file(
+                blob, PurePosixPath(normalized or "").stem, codec, delete_edges,
+            )
+        try:
+            row = self._conn.execute("SELECT crg_run(?)", (token,)).fetchone()
+        except BaseException:
+            crg_fast.discard_job(token)
+            raise
+        foreign = int(row[0])
+        if foreign < 0:
+            return False
+        if self._bulk_replaced is not None:
+            self._bulk_replacing.append(normalized)
+        if bulk_files is not None:
+            if foreign:
+                self._bulk_edge_files = None
+            else:
+                bulk_files.add(normalized)
+        return True
+
     def _replace_file_data(
         self, file_path: str, nodes: list[NodeInfo], edges: list[EdgeInfo], fhash: str = ""
     ) -> None:
@@ -2483,6 +2532,9 @@ class GraphStore:
         Must be called inside an open transaction (BEGIN IMMEDIATE).
         """
         normalized = normalize_file_path(file_path)
+        if self._native_replace(normalized, nodes, edges, fhash):
+            self._invalidate_cache()
+            return
         # Same-file definitions that share a base qualified name keep their
         # own rows (#585). Plan identities before the old rows are deleted.
         identities = self._plan_file_identities(normalized, nodes)
