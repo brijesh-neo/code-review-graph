@@ -26,6 +26,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePath
+from stat import S_ISLNK
 from typing import Any, NamedTuple, Optional
 
 try:
@@ -739,6 +740,29 @@ def _python_unreachable_import_positions(
     )
     visitor.visit(tree)
     return frozenset(visitor.positions)
+
+
+# The dead call and import positions the native engine computed for one
+# source (``fast_parser.python_static_passes``), so the extraction of that
+# source skips the ``ast`` passes above. Compared by identity: only the
+# very bytes object the native pass read matches.
+_PY_NATIVE_STATIC: list[
+    Optional[tuple[bytes, frozenset[tuple[int, int]], frozenset[tuple[int, int]]]]
+] = [None]
+
+
+def _python_dead_call_positions(source: bytes) -> frozenset[tuple[int, int]]:
+    native = _PY_NATIVE_STATIC[0]
+    if native is not None and native[0] is source:
+        return native[1]
+    return _python_unreachable_call_positions(source)
+
+
+def _python_dead_import_positions(source: bytes) -> frozenset[tuple[int, int]]:
+    native = _PY_NATIVE_STATIC[0]
+    if native is not None and native[0] is source:
+        return native[2]
+    return _python_unreachable_import_positions(source)
 
 
 # ---------------------------------------------------------------------------
@@ -2876,6 +2900,47 @@ def _resolved_dir(directory: str) -> str:
         return normalize_file_path(Path(directory).resolve())
     except (OSError, ValueError, RuntimeError):
         return ""
+
+
+def _resolved_path(path: str | Path) -> Path:
+    """``Path(path).resolve()`` with one ``lstat`` where that suffices.
+
+    An absolute path whose last component exists and is not a symlink
+    resolves to its resolved parent (cached like every ``_resolved_dir``
+    lookup) plus its name. Anything else, and Windows, where ``resolve`` also
+    fixes the spelling, takes the full ``resolve``.
+    """
+    path = Path(path)
+    if os.name != "nt" and path.is_absolute():
+        try:
+            file_stat = os.lstat(path)
+        except OSError:
+            return path.resolve()
+        if not S_ISLNK(file_stat.st_mode):
+            parent = _resolved_dir(str(path.parent))
+            if parent:
+                return Path(parent) / path.name
+    return path.resolve()
+
+
+def _resolved_file(module_file: str | Path) -> tuple[Path, os.stat_result]:
+    """``Path(module_file).resolve()`` and the target's ``stat()``, in one syscall.
+
+    An absolute path whose last component is not a symlink resolves to its
+    resolved parent (cached like every ``_resolved_dir`` lookup) plus its
+    name, and its ``lstat`` is its ``stat``. Anything else, and Windows, where
+    ``resolve`` also fixes the spelling, takes the full ``resolve``. Raises
+    ``OSError`` or ``ValueError`` where ``resolve().stat()`` would.
+    """
+    path = Path(module_file)
+    if os.name != "nt" and path.is_absolute():
+        file_stat = os.lstat(path)
+        if not S_ISLNK(file_stat.st_mode):
+            parent = _resolved_dir(str(path.parent))
+            if parent:
+                return Path(parent) / path.name, file_stat
+    resolved = path.resolve()
+    return resolved, resolved.stat()
 
 
 def _strip_prefix(normalized: str, root: str) -> Optional[str]:
@@ -10291,8 +10356,7 @@ class CodeParser:
         if not module_file.endswith(".py"):
             return {}
         try:
-            module_path = Path(module_file).resolve()
-            file_stat = module_path.stat()
+            module_path, file_stat = _resolved_file(module_file)
         except (OSError, ValueError):
             return {}
         resolved = normalize_file_path(module_path)
@@ -10340,8 +10404,7 @@ class CodeParser:
     ) -> dict[str, tuple[str, str]]:
         """Resolve class names in one module without borrowing caller names."""
         try:
-            module_path = Path(module_file).resolve()
-            file_stat = module_path.stat()
+            module_path, file_stat = _resolved_file(module_file)
             source = module_path.read_bytes()
         except (OSError, RuntimeError, ValueError):
             return {}
@@ -10989,8 +11052,7 @@ class CodeParser:
         if not module_file.endswith(".py"):
             return {}
         try:
-            module_path = Path(module_file).resolve()
-            file_stat = module_path.stat()
+            module_path, file_stat = _resolved_file(module_file)
         except (OSError, ValueError):
             return {}
         resolved = normalize_file_path(module_path)
@@ -17939,7 +18001,7 @@ class CodeParser:
         if (
             language == "python"
             and (child.start_point[0] + 1, child.start_point[1])
-            in _python_unreachable_call_positions(source)
+            in _python_dead_call_positions(source)
         ):
             return True
 
@@ -20823,8 +20885,7 @@ class CodeParser:
     ) -> dict[str, str]:
         """Return exported names mapped to their repository-local origin files."""
         try:
-            module_path = Path(module_file).resolve()
-            file_stat = module_path.stat()
+            module_path, file_stat = _resolved_file(module_file)
         except (OSError, ValueError):
             return {}
         resolved_module = normalize_file_path(module_path)
@@ -20971,9 +21032,9 @@ class CodeParser:
         configured repository root when there is one, else the nearest VCS
         checkout at or above the caller.
         """
-        caller_dir = Path(file_path).resolve().parent
         if self._repo_root is not None:
             return self._repo_root
+        caller_dir = _resolved_path(file_path).parent
         for candidate in (caller_dir, *caller_dir.parents):
             if (candidate / ".git").exists() or (candidate / ".svn").exists():
                 return candidate
@@ -21222,7 +21283,7 @@ class CodeParser:
         # A repository path can be a symlink to a file elsewhere; only a file
         # that really lives inside the repository is read.
         try:
-            real_path = Path(module_file).resolve()
+            real_path = _resolved_path(module_file)
         except (OSError, ValueError):
             real_path = None
         module_name = (
@@ -21469,7 +21530,7 @@ class CodeParser:
         if candidate.is_absolute():
             boundary = self._import_repo_boundary(file_path)
             try:
-                resolved = candidate.resolve()
+                resolved = _resolved_path(candidate)
             except (OSError, ValueError):
                 return None
             if not self._path_is_within(resolved, boundary):
@@ -21494,7 +21555,7 @@ class CodeParser:
         is another checkout or a site-packages copy, not this repository's
         module.
         """
-        caller_dir = Path(file_path).resolve().parent
+        caller_dir = _resolved_path(file_path).parent
         boundary = self._import_repo_boundary(file_path)
         leading_dots = len(module) - len(module.lstrip("."))
         module_name = module[leading_dots:]
@@ -21554,7 +21615,7 @@ class CodeParser:
             base = root / relative
             for candidate in self._python_module_candidates(base, has_tail):
                 try:
-                    resolved = candidate.resolve()
+                    resolved = _resolved_path(candidate)
                 except (OSError, ValueError):
                     continue
                 if not self._path_is_within(resolved, boundary):
@@ -22065,7 +22126,7 @@ class CodeParser:
             # ``source ./lib.sh`` or ``source lib.sh`` — resolve relative
             # to the caller's directory. See: #197
             try:
-                target = (caller_dir / module).resolve()
+                target = _resolved_path(caller_dir / module)
                 if target.is_file():
                     return str(target)
             except (OSError, ValueError):
@@ -22077,7 +22138,7 @@ class CodeParser:
             # the caller's directory. Non-relative targets (URLs, bare
             # identifiers like ``nixpkgs``) are left unresolved.
             try:
-                target = (caller_dir / module).resolve()
+                target = _resolved_path(caller_dir / module)
                 if target.is_file():
                     return str(target)
             except (OSError, ValueError):
@@ -22091,7 +22152,7 @@ class CodeParser:
             # module string as the edge target).
             if module.endswith(".zig"):
                 try:
-                    target = (caller_dir / module).resolve()
+                    target = _resolved_path(caller_dir / module)
                     if target.is_file():
                         return str(target)
                 except (OSError, ValueError):
@@ -22312,7 +22373,7 @@ class CodeParser:
             if "/" in module or module.endswith(".php"):
                 try:
                     boundary = self._php_repository_boundary(caller_dir)
-                    target = (caller_dir / module).resolve()
+                    target = _resolved_path(caller_dir / module)
                 except (OSError, RuntimeError, ValueError):
                     return None
                 if boundary is not None and _path_is_within(target, boundary) and target.is_file():
@@ -22550,7 +22611,7 @@ class CodeParser:
     ) -> Optional[Path]:
         """The uncached body of :meth:`_resolve_go_package_dir`."""
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = _resolved_path(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         boundary = self._import_repo_boundary(file_path)
@@ -22757,7 +22818,7 @@ class CodeParser:
         if not module:
             return None
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = _resolved_path(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         boundary = self._import_repo_boundary(file_path)
@@ -22893,7 +22954,7 @@ class CodeParser:
         if not module:
             return None
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = _resolved_path(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         boundary = self._import_repo_boundary(file_path)
@@ -22965,7 +23026,7 @@ class CodeParser:
     ) -> Optional[tuple[Path, Path, Path, dict[str, Path], Path]]:
         """Discover a bounded Cargo crate/workspace once per source directory."""
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = _resolved_path(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         if self._repo_root is not None and not _path_is_within(
@@ -23393,7 +23454,7 @@ class CodeParser:
         module_path = Path(module)
         if language == "python" and module_path.is_absolute():
             try:
-                candidate = module_path.resolve()
+                candidate = _resolved_path(module_path)
             except (OSError, ValueError):
                 return None
             boundary = self._import_repo_boundary(file_path)
@@ -23437,7 +23498,7 @@ class CodeParser:
         # A repository path can be a symlink to a file elsewhere; only a file
         # that really lives inside the repository is read.
         try:
-            real_path: Optional[Path] = Path(module_file).resolve()
+            real_path: Optional[Path] = _resolved_path(module_file)
         except (OSError, ValueError):
             real_path = None
         origin = (
@@ -24887,7 +24948,7 @@ class CodeParser:
         """``TYPE_CHECKING`` wins: such an import never runs, even in a function."""
         if (
             (node.start_point[0] + 1, node.start_point[1])
-            in _python_unreachable_import_positions(source)
+            in _python_dead_import_positions(source)
         ):
             return IMPORT_CONTEXT_TYPE_ONLY
         current = node.parent

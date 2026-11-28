@@ -17,6 +17,7 @@ use pyo3::types::{PyBytes, PyCapsule, PyList, PyString, PyTuple};
 use tree_sitter::ffi;
 
 mod python_receivers;
+mod py_evidence;
 mod typed_calls;
 mod extract;
 mod store;
@@ -33,6 +34,8 @@ mod communities;
 mod flows;
 mod leiden;
 mod entry_points;
+mod py_extract;
+mod py_static;
 mod rows;
 mod store_batch;
 
@@ -367,5 +370,9 @@ fn crg_fast(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(entry_points::stage_entry_scan, module)?)?;
     module.add_function(wrap_pyfunction!(entry_points::take_entry_scan, module)?)?;
     module.add_function(wrap_pyfunction!(flows::take_flow_trace, module)?)?;
+    module.add_function(wrap_pyfunction!(py_extract::python_extract_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(py_extract::decode_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(py_extract::python_ambiguous_method_scopes, module)?)?;
+    module.add_function(wrap_pyfunction!(py_static::python_static_passes, module)?)?;
     Ok(())
 }

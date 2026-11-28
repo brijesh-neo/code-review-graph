@@ -22,6 +22,8 @@ struct Kinds {
     call_types: HashSet<String>,
     block_types: HashSet<String>,
     binding_types: HashSet<String>,
+    /// Python: the typed-parameter and typed-binding readers run natively.
+    python: bool,
 }
 
 struct Lookups<'py> {
@@ -63,10 +65,18 @@ impl<'py, 'a> Walk<'py, 'a> {
         if kinds.function_types.contains(kind) {
             let scoped = bindings.copy()?;
             scoped.update(class_fields.as_mapping())?;
-            let typed = self
-                .call(intern!(py, "typed_parameters"), (self.wrap(node)?,))?
-                .cast_into::<PyDict>()?;
-            scoped.update(typed.as_mapping())?;
+            if kinds.python {
+                let mut typed: Vec<(String, String)> = Vec::new();
+                self.typed_parameters(node, node, 0, &mut typed);
+                for (name, type_name) in typed {
+                    scoped.set_item(name, type_name)?;
+                }
+            } else {
+                let typed = self
+                    .call(intern!(py, "typed_parameters"), (self.wrap(node)?,))?
+                    .cast_into::<PyDict>()?;
+                scoped.update(typed.as_mapping())?;
+            }
             for child in Self::children(node) {
                 self.typed_walk(child, &scoped, class_fields, depth + 1, kinds, lookups)?;
             }
@@ -81,9 +91,16 @@ impl<'py, 'a> Walk<'py, 'a> {
         }
         // ``_typed_bindings_from_node`` returns nothing for any other type.
         if kinds.binding_types.contains(kind) {
-            let new_bindings = self
-                .call(intern!(py, "typed_bindings"), (self.wrap(node)?,))?
-                .cast_into::<PyDict>()?;
+            let new_bindings = if kinds.python {
+                let found = PyDict::new(py);
+                if let Some((name, type_name)) = self.python_typed_binding(node) {
+                    found.set_item(name, type_name)?;
+                }
+                found
+            } else {
+                self.call(intern!(py, "typed_bindings"), (self.wrap(node)?,))?
+                    .cast_into::<PyDict>()?
+            };
             if !new_bindings.is_empty() {
                 // Initializers are evaluated before their declaration becomes
                 // visible, so visit children with the previous environment.
@@ -159,6 +176,7 @@ pub fn typed_call_walk<'py>(
         call_types: names(&call_types)?,
         block_types: names(&block_types)?,
         binding_types: names(&binding_types)?,
+        python: walk.callbacks.hasattr(intern!(py, "native_python"))?,
     };
     let lookups = Lookups { import_map, defined_names };
     let ts_root = unsafe { tree_sitter::Node::from_raw(node.raw.0) };
