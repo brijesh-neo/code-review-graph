@@ -8,20 +8,27 @@
 //! collisions and the stored ones, collapse them by call site and insert
 //! them, every text value stripped as `strip_params` strips it.
 //!
-//! Only a file with no previous rows takes this path, so the per-file DELETEs
-//! and the old-row identity matching never apply. The job stops before the
-//! first file it cannot store exactly as Python would (no blob, rows already
-//! filed under its path, an extra it does not read as `json.loads` does) and
-//! returns how many files it stored; Python stores that file and stages the
-//! rest. All of a file's reads run before any of its writes, so a file the
-//! job hands back has written nothing.
+//! A batch job takes only files with no previous rows, so the per-file
+//! DELETEs and the old-row identity matching never apply there. It stops
+//! before the first file it cannot store exactly as Python would (no blob,
+//! rows already filed under its path, an extra it does not read as
+//! `json.loads` does) and returns how many files it stored; Python stores
+//! that file and stages the rest.
+//!
+//! An update stores each file in its own job (`stage_store_file`, or
+//! `stage_store_edges` for a file whose edges alone are re-saved): the old
+//! rows are read and matched as `_plan_file_identities` matches them, then
+//! the file's rows are deleted and written. All of a file's reads run before
+//! any of its writes, so a file a job hands back has written nothing.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyString};
 use sha2::{Digest, Sha256};
+use libsqlite3_sys as ffi;
 
 use crate::node_rows::{ascii_docstring, index_tokens};
 use crate::pathcodec::{Paths, py_isspace};
@@ -275,6 +282,271 @@ fn collision_map(nodes: &[Node], bases: &[String], identities: &[String]) -> Col
     by_base
 }
 
+// -- a file the graph already holds rows of ---------------------------------------
+
+const OLD_ROWS_SQL: &str = "SELECT id, kind, name, qualified_name, file_path, line_start, \
+    line_end, language, parent_name, params, return_type, modifiers, \
+    is_test FROM nodes WHERE file_path = ? ORDER BY id";
+const STORED_SQL: &str = "SELECT qualified_name, line_start, line_end FROM nodes \
+    WHERE file_path = ?";
+const ORDERED_PAIRS_MAX_STEPS: usize = 1_000_000;
+
+/// `GraphStore._collision_base` for a name without a newline.
+fn collision_base(qualified: &str) -> &str {
+    // The base is greedy: the longest one whose rest is a collision suffix.
+    let mut end = qualified.len();
+    while let Some(at) = qualified[..end].rfind(":S") {
+        if at >= 1 && is_collision_identity(&qualified[..at], qualified) {
+            return &qualified[..at];
+        }
+        end = at;
+    }
+    qualified
+}
+
+/// `_ordered_pairs`.
+fn ordered_pairs(new_lines: &[i64], old_lines: &[i64]) -> Vec<(usize, usize)> {
+    if new_lines.len() == old_lines.len() {
+        return (0..new_lines.len()).map(|i| (i, i)).collect();
+    }
+    let new_is_longer = new_lines.len() > old_lines.len();
+    let (longer, shorter) = if new_is_longer { (new_lines, old_lines) } else { (old_lines, new_lines) };
+    if shorter.is_empty() {
+        return Vec::new();
+    }
+    let skips = longer.len() - shorter.len();
+    let sign = if new_is_longer { 1 } else { -1 };
+    let offset = |i: usize, j: usize| (longer[i] - shorter[j]) * sign;
+    let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(shorter.len());
+    let too_many = (skips + 1)
+        .checked_mul(skips + 1)
+        .and_then(|square| square.checked_mul(shorter.len()))
+        .is_none_or(|steps| steps > ORDERED_PAIRS_MAX_STEPS);
+    if too_many {
+        pairs.extend((0..shorter.len()).map(|j| (j, j)));
+    } else {
+        let mut cost: Vec<i64> = (0..=skips).map(|k| offset(k, 0).abs()).collect();
+        let mut back: Vec<Vec<usize>> = vec![vec![usize::MAX; skips + 1]];
+        for j in 1..shorter.len() {
+            let mut step = vec![0i64; skips + 1];
+            let mut choice = vec![0usize; skips + 1];
+            for k in 0..=skips {
+                let here = offset(j + k, j);
+                let (mut best_cost, mut best_k) = (-1i64, 0usize);
+                for previous in 0..=k {
+                    let candidate = cost[previous] + (here - offset(j - 1 + previous, j - 1)).abs();
+                    if best_cost < 0 || candidate < best_cost {
+                        best_cost = candidate;
+                        best_k = previous;
+                    }
+                }
+                step[k] = best_cost;
+                choice[k] = best_k;
+            }
+            back.push(choice);
+            cost = step;
+        }
+        let mut k = (0..=skips).min_by_key(|&item| (cost[item], item)).unwrap_or(0);
+        for j in (0..shorter.len()).rev() {
+            pairs.push((j + k, j));
+            k = back[j][k];
+        }
+        pairs.reverse();
+    }
+    if new_is_longer {
+        pairs
+    } else {
+        pairs.into_iter().map(|(long, short)| (short, long)).collect()
+    }
+}
+
+/// One row `_plan_file_identities` reads.
+struct OldRow {
+    id: i64,
+    qualified: String,
+    line_start: i64,
+    kind: Option<String>,
+    name: Option<String>,
+    language: String,
+    parent_name: Option<String>,
+    params: Option<String>,
+    return_type: Option<String>,
+    modifiers: Option<String>,
+    is_test: bool,
+}
+
+type Signature<'a> = (
+    Option<&'a str>, Option<&'a str>, Option<&'a str>, &'a str,
+    Option<&'a str>, Option<&'a str>, Option<&'a str>, bool,
+);
+
+/// `_semantic_signature`.
+fn node_signature(node: &Node) -> Signature<'_> {
+    (
+        Some(&node.kind), Some(&node.name), node.parent_name.as_deref(), &node.language,
+        node.params.as_deref(), node.return_type.as_deref(), node.modifiers.as_deref(),
+        node.is_test,
+    )
+}
+
+/// `_row_semantic_signature`.
+fn row_signature(row: &OldRow) -> Signature<'_> {
+    (
+        row.kind.as_deref(), row.name.as_deref(), row.parent_name.as_deref(), &row.language,
+        row.params.as_deref(), row.return_type.as_deref(), row.modifiers.as_deref(),
+        row.is_test,
+    )
+}
+
+/// The rows stored under *normalized*. Python reads them before it deletes
+/// and writes, and resolves the edges after; that is the same only when every
+/// one is this file's own (its path, or under `"<path>::"`), as no endpoint
+/// lookup can then see it.
+fn old_rows(db: *mut ffi::sqlite3, paths: &Paths, normalized: &str) -> R<Vec<OldRow>> {
+    let rows = Rows::new(db, OLD_ROWS_SQL, paths)?;
+    rows.bind_text(1, &paths.strip(normalized))?;
+    let local_prefix = format!("{normalized}::");
+    let mut found = Vec::new();
+    while rows.step()? {
+        let qualified = rows.req(3)?;
+        if qualified.contains('\n') || (qualified != normalized && !qualified.starts_with(&local_prefix)) {
+            return Err(Fail::Back);
+        }
+        found.push(OldRow {
+            id: rows.int(0)?,
+            qualified,
+            line_start: rows.int(5)?,
+            kind: rows.text(1)?,
+            name: rows.text(2)?,
+            language: rows.text(7)?.unwrap_or_default(),
+            parent_name: rows.text(8)?,
+            params: rows.text(9)?,
+            return_type: rows.text(10)?,
+            modifiers: rows.text(11)?,
+            is_test: rows.truthy(12)?,
+        });
+    }
+    Ok(found)
+}
+
+/// `_plan_file_identities` for a file with stored rows *old* (in id order).
+fn plan_with_old(nodes: &[Node], bases: &[String], old: &[OldRow]) -> Vec<String> {
+    let mut order: Vec<&str> = Vec::new();
+    let mut new_by_base: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (index, base) in bases.iter().enumerate() {
+        new_by_base.entry(base.as_str()).or_insert_with(|| {
+            order.push(base.as_str());
+            Vec::new()
+        }).push(index);
+    }
+    let mut old_by_base: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (at, row) in old.iter().enumerate() {
+        old_by_base.entry(collision_base(&row.qualified)).or_default().push(at);
+    }
+    let reserved: HashSet<&str> = old.iter().map(|row| row.qualified.as_str()).collect();
+    let mut assigned: HashSet<String> = HashSet::default();
+    let mut planned: Vec<Option<String>> = vec![None; nodes.len()];
+    let no_rows: Vec<usize> = Vec::new();
+    for base in order {
+        let indices = &new_by_base[base];
+        let candidates = old_by_base.get(base).unwrap_or(&no_rows);
+        let mut used: HashSet<usize> = HashSet::default();
+        let mut take = |planned: &mut Vec<Option<String>>, used: &mut HashSet<usize>, index: usize, at: usize| {
+            let qualified = old[at].qualified.clone();
+            assigned.insert(qualified.clone());
+            planned[index] = Some(qualified);
+            used.insert(at);
+        };
+        // Signature groups, each paired in order.
+        let mut signatures: Vec<Signature<'_>> = Vec::new();
+        let mut new_by_signature: HashMap<Signature<'_>, Vec<usize>> = HashMap::default();
+        for &index in indices {
+            let signature = node_signature(&nodes[index]);
+            new_by_signature.entry(signature).or_insert_with(|| {
+                signatures.push(signature);
+                Vec::new()
+            }).push(index);
+        }
+        let mut old_by_signature: HashMap<Signature<'_>, Vec<usize>> = HashMap::default();
+        for &at in candidates {
+            old_by_signature.entry(row_signature(&old[at])).or_default().push(at);
+        }
+        for signature in &signatures {
+            let Some(old_group) = old_by_signature.get_mut(signature) else { continue };
+            let group = new_by_signature.get_mut(signature).unwrap();
+            group.sort_by_key(|&index| (nodes[index].line_start, index));
+            old_group.sort_by_key(|&at| (old[at].line_start, old[at].id));
+            let new_lines: Vec<i64> = group.iter().map(|&index| nodes[index].line_start).collect();
+            let old_lines: Vec<i64> = old_group.iter().map(|&at| old[at].line_start).collect();
+            for (new_pos, old_pos) in ordered_pairs(&new_lines, &old_lines) {
+                take(&mut planned, &mut used, group[new_pos], old_group[old_pos]);
+            }
+        }
+        // As many old as new left: pair them in order.
+        let mut left_new: Vec<usize> =
+            indices.iter().copied().filter(|&index| planned[index].is_none()).collect();
+        left_new.sort_by_key(|&index| (nodes[index].line_start, index));
+        let mut left_old: Vec<usize> =
+            candidates.iter().copied().filter(|at| !used.contains(at)).collect();
+        left_old.sort_by_key(|&at| (old[at].line_start, old[at].id));
+        if !left_new.is_empty() && left_new.len() == left_old.len() {
+            for (index, at) in left_new.into_iter().zip(left_old) {
+                take(&mut planned, &mut used, index, at);
+            }
+        }
+        // A single unused row at the same line.
+        for &index in indices {
+            if planned[index].is_some() {
+                continue;
+            }
+            let line = nodes[index].line_start;
+            let mut exact = candidates.iter().filter(|&&at| !used.contains(&at) && old[at].line_start == line);
+            if let (Some(&at), None) = (exact.next(), exact.next()) {
+                take(&mut planned, &mut used, index, at);
+            }
+        }
+        drop(take);
+        for &index in indices {
+            if planned[index].is_some() {
+                continue;
+            }
+            let qualified = if !reserved.contains(base) && !assigned.contains(base) {
+                base.to_string()
+            } else {
+                let stem = format!("{base}:S{}", disambiguator(&nodes[index]));
+                let mut qualified = stem.clone();
+                let mut ordinal = 2;
+                while reserved.contains(qualified.as_str()) || assigned.contains(&qualified) {
+                    qualified = format!("{stem}:{ordinal}");
+                    ordinal += 1;
+                }
+                qualified
+            };
+            assigned.insert(qualified.clone());
+            planned[index] = Some(qualified);
+        }
+    }
+    planned.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+/// `_replace_file_edges`'s collision map, from the rows stored under *normalized*.
+fn stored_collisions(db: *mut ffi::sqlite3, paths: &Paths, normalized: &str) -> R<Collisions> {
+    let rows = Rows::new(db, STORED_SQL, paths)?;
+    rows.bind_text(1, &paths.strip(normalized))?;
+    let mut by_base: Collisions = HashMap::default();
+    while rows.step()? {
+        let qualified = rows.req(0)?;
+        if qualified.contains('\n') {
+            return Err(Fail::Back);
+        }
+        let (line_start, line_end) = (rows.int(1)?, rows.int(2)?);
+        by_base.entry(collision_base(&qualified).to_string()).or_default()
+            .push((line_start, line_end, qualified));
+    }
+    by_base.retain(|base, found| found.len() > 1 || found[0].2 != *base);
+    Ok(by_base)
+}
+
 /// `_plain_collision_name`.
 fn plain_name(qualified: &str) -> &str {
     let symbol = match qualified.split_once("::") {
@@ -476,6 +748,9 @@ fn resolve_endpoints(
         }
         let candidates = &cache[endpoint.as_str()];
         let replaced = if candidates.len() == 1 {
+            if candidates[0] == *endpoint {
+                continue;
+            }
             candidates[0].clone()
         } else if called == Some(index) {
             draft.extra = ambiguous_extra(&draft.extra, endpoint, candidates)?;
@@ -493,12 +768,12 @@ fn resolve_endpoints(
 }
 
 /// The confidence, tier and source offset `_insert_edges` reads from an extra.
-fn edge_scores(extra: &Extra) -> R<(f64, String, Option<i64>)> {
+fn edge_scores(extra: &Extra) -> R<(f64, Cow<'static, str>, Option<i64>)> {
     let dict = match extra {
         Extra::Text(text)
             if text == "{}" || !(text.contains("confidence") || text.contains("source_offset")) =>
         {
-            return Ok((1.0, "EXTRACTED".to_string(), None));
+            return Ok((1.0, Cow::Borrowed("EXTRACTED"), None));
         }
         _ => extra.dict()?,
     };
@@ -510,8 +785,8 @@ fn edge_scores(extra: &Extra) -> R<(f64, String, Option<i64>)> {
         Some(_) => return Err(Fail::Back),
     };
     let tier = match dict.get("confidence_tier") {
-        None => "EXTRACTED".to_string(),
-        Some(Value::Str(s)) => s.clone(),
+        None => Cow::Borrowed("EXTRACTED"),
+        Some(Value::Str(s)) => Cow::Owned(s.clone()),
         Some(_) => return Err(Fail::Back),
     };
     let offset = match dict.get("source_offset") {
@@ -549,7 +824,8 @@ struct EdgeRow {
     draft: Draft,
     extra_text: String,
     confidence: f64,
-    tier: String,
+    tier: Cow<'static, str>,
+    offset: Option<i64>,
 }
 
 struct Plan {
@@ -558,8 +834,9 @@ struct Plan {
     foreign_edges: bool,
 }
 
-/// Everything one file writes, read before it writes anything.
-fn plan_file(file: &FileRows, stem: &str, lookups: &Lookups<'_>) -> R<Plan> {
+/// Everything one file writes, read before it writes anything. *old* holds
+/// the rows stored under its path (`_plan_file_identities` reads them).
+fn plan_file(file: &mut FileRows, stem: &str, old: &[OldRow], lookups: &Lookups<'_>) -> R<Plan> {
     let normalized = file.path.as_str();
     if normalized.contains("::") || normalized.ends_with(':')
         || file.nodes.iter().any(|node| node.file_path != normalized)
@@ -567,7 +844,11 @@ fn plan_file(file: &FileRows, stem: &str, lookups: &Lookups<'_>) -> R<Plan> {
         return Err(Fail::Back);
     }
     let bases: Vec<String> = file.nodes.iter().map(qualified_of).collect();
-    let identities = plan_identities(&file.nodes, &bases);
+    let identities = if old.is_empty() {
+        plan_identities(&file.nodes, &bases)
+    } else {
+        plan_with_old(&file.nodes, &bases, old)
+    };
     let mut nodes = Vec::with_capacity(file.nodes.len());
     for ((node, base), qualified) in file.nodes.iter().zip(&bases).zip(identities.iter()) {
         let token_name = if node.kind == "File" { "" } else { node.name.as_str() };
@@ -580,53 +861,80 @@ fn plan_file(file: &FileRows, stem: &str, lookups: &Lookups<'_>) -> R<Plan> {
         });
     }
     let collisions = collision_map(&file.nodes, &bases, &identities);
-    let local_prefix = format!("{normalized}::");
-    let mut cache: HashMap<String, Vec<String>> = HashMap::default();
-    let mut edges: Vec<EdgeRow> = Vec::with_capacity(file.edges.len());
-    let mut sites: HashMap<(String, String, String, String, i64, Option<i64>), usize> =
-        HashMap::default();
-    let mut foreign_edges = false;
-    for edge in &file.edges {
-        let extra = Extra::Text(edge.extra.clone());
-        let mut draft = Draft {
-            kind: edge.kind.clone(), source: edge.source.clone(), target: edge.target.clone(),
-            file_path: edge.file_path.clone(), line: edge.line, extra,
-        };
-        if !collisions.is_empty()
-            && let Some((source, target, extra)) =
-                align(&edge.kind, &edge.source, &edge.target, edge.line, &draft.extra, &collisions)?
-        {
-            draft.source = source;
-            draft.target = target;
-            if let Some(extra) = extra {
-                draft.extra = extra;
-            }
-        }
-        resolve_endpoints(&mut draft, &local_prefix, &mut cache, lookups)?;
-        foreign_edges |= draft.file_path != normalized;
-        let (confidence, tier, offset) = edge_scores(&draft.extra)?;
-        let extra_text = match &draft.extra {
-            Extra::Text(text) => text.clone(),
-            Extra::Dict(dict) if dict.items.is_empty() => "{}".to_string(),
-            Extra::Dict(dict) => pyjson::dumps_dict(dict, false),
-        };
-        let site = (
-            draft.kind.clone(), draft.source.clone(), draft.target.clone(),
-            draft.file_path.clone(), draft.line, offset,
-        );
-        let row = EdgeRow { draft, extra_text, confidence, tier };
-        match sites.get(&site) {
-            Some(&at) => edges[at] = row,
-            None => {
-                sites.insert(site, edges.len());
-                edges.push(row);
-            }
-        }
-    }
+    // The writer reads the nodes, path and hash; the edges move into the rows.
+    let (edges, foreign_edges) =
+        plan_edges(std::mem::take(&mut file.edges), normalized, &collisions, lookups)?;
     Ok(Plan { nodes, edges, foreign_edges })
 }
 
+/// `_aligned_edges` and the call-site collapse of `_insert_edges`: the rows,
+/// and whether one is filed under another path.
+fn plan_edges(
+    parsed: Vec<Edge>, normalized: &str, collisions: &Collisions, lookups: &Lookups<'_>,
+) -> R<(Vec<EdgeRow>, bool)> {
+    let local_prefix = format!("{normalized}::");
+    let mut cache: HashMap<String, Vec<String>> = HashMap::default();
+    let mut edges: Vec<EdgeRow> = Vec::with_capacity(parsed.len());
+    let mut foreign_edges = false;
+    for edge in parsed {
+        let mut extra = Extra::Text(edge.extra);
+        let aligned = if collisions.is_empty() {
+            None
+        } else {
+            align(&edge.kind, &edge.source, &edge.target, edge.line, &extra, collisions)?
+        };
+        let (source, target) = match aligned {
+            Some((source, target, aligned_extra)) => {
+                if let Some(aligned_extra) = aligned_extra {
+                    extra = aligned_extra;
+                }
+                (source, target)
+            }
+            None => (edge.source, edge.target),
+        };
+        let mut draft = Draft {
+            kind: edge.kind, source, target, file_path: edge.file_path, line: edge.line, extra,
+        };
+        resolve_endpoints(&mut draft, &local_prefix, &mut cache, lookups)?;
+        foreign_edges |= draft.file_path != normalized;
+        let (confidence, tier, offset) = edge_scores(&draft.extra)?;
+        let extra_text = match std::mem::replace(&mut draft.extra, Extra::Text(String::new())) {
+            Extra::Text(text) => text,
+            Extra::Dict(dict) if dict.items.is_empty() => "{}".to_string(),
+            Extra::Dict(dict) => pyjson::dumps_dict(&dict, false),
+        };
+        edges.push(EdgeRow { draft, extra_text, confidence, tier, offset });
+    }
+    // One row per call site: the last edge at a site wins, in the position
+    // the site was first seen.
+    let mut order: Vec<usize> = Vec::with_capacity(edges.len());
+    {
+        let mut sites: HashMap<(&str, &str, &str, &str, i64, Option<i64>), usize> =
+            HashMap::default();
+        for (at, row) in edges.iter().enumerate() {
+            let d = &row.draft;
+            let site = (
+                d.kind.as_str(), d.source.as_str(), d.target.as_str(), d.file_path.as_str(),
+                d.line, row.offset,
+            );
+            match sites.get(&site) {
+                Some(&slot) => order[slot] = at,
+                None => {
+                    sites.insert(site, order.len());
+                    order.push(at);
+                }
+            }
+        }
+    }
+    if order.len() != edges.len() {
+        let mut taken: Vec<Option<EdgeRow>> = edges.into_iter().map(Some).collect();
+        edges = order.iter().filter_map(|&at| taken[at].take()).collect();
+    }
+    Ok((edges, foreign_edges))
+}
+
 struct Writer<'p> {
+    delete_nodes: Stmt,
     upsert: Stmt,
     insert: Stmt,
     delete_edges: Stmt,
@@ -634,56 +942,82 @@ struct Writer<'p> {
 }
 
 impl Writer<'_> {
-    fn text(&self, stmt: &Stmt, index: i32, value: &str) -> Result<(), String> {
-        stmt.bind_text(index, &self.paths.strip(value))
+    /// Binds the stored form of *value* without a copy. A changed value is
+    /// written into this parameter's own buffer, which nothing touches again
+    /// until the row is stepped.
+    fn text(&self, bufs: &mut [String], stmt: &Stmt, index: i32, value: &str) -> Result<(), String> {
+        let stored = self.paths.strip_to(value, &mut bufs[index as usize]);
+        // SAFETY: *stored* is *value* (alive for the whole write) or its
+        // parameter's buffer, and every text parameter is rebound per row.
+        unsafe { stmt.bind_text_static(index, stored) }
     }
 
-    fn opt(&self, stmt: &Stmt, index: i32, value: Option<&str>) -> Result<(), String> {
+    fn opt(
+        &self, bufs: &mut [String], stmt: &Stmt, index: i32, value: Option<&str>,
+    ) -> Result<(), String> {
         match value {
-            Some(value) => self.text(stmt, index, value),
+            Some(value) => self.text(bufs, stmt, index, value),
             None => stmt.bind_null(index),
         }
     }
 
-    fn write(&self, file: &FileRows, plan: &Plan, delete_edges: bool) -> Result<(), String> {
+    fn new(db: *mut ffi::sqlite3, paths: &Paths) -> Result<Writer<'_>, String> {
+        Ok(Writer {
+            delete_nodes: Stmt::prepare(db, "DELETE FROM nodes WHERE file_path = ?")?,
+            upsert: Stmt::prepare(db, NODE_UPSERT_SQL)?,
+            insert: Stmt::prepare(db, EDGE_INSERT_SQL)?,
+            delete_edges: Stmt::prepare(db, "DELETE FROM edges WHERE file_path = ?")?,
+            paths,
+        })
+    }
+
+    fn write(
+        &self, file: &FileRows, plan: &Plan, delete_nodes: bool, delete_edges: bool,
+    ) -> Result<(), String> {
+        let mut bufs: Vec<String> = vec![String::new(); 19];
+        let b = bufs.as_mut_slice();
+        if delete_nodes {
+            self.text(b, &self.delete_nodes, 1, &file.path)?;
+            self.delete_nodes.run()?;
+        }
         if delete_edges {
-            self.text(&self.delete_edges, 1, &file.path)?;
+            self.text(b, &self.delete_edges, 1, &file.path)?;
             self.delete_edges.run()?;
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let s = &self.upsert;
         for (node, row) in file.nodes.iter().zip(&plan.nodes) {
-            self.text(s, 1, &node.kind)?;
-            self.text(s, 2, &node.name)?;
-            self.text(s, 3, &row.qualified)?;
-            self.text(s, 4, &node.file_path)?;
+            self.text(b, s, 1, &node.kind)?;
+            self.text(b, s, 2, &node.name)?;
+            self.text(b, s, 3, &row.qualified)?;
+            self.text(b, s, 4, &node.file_path)?;
             s.bind_i64(5, node.line_start)?;
             s.bind_i64(6, node.line_end)?;
-            self.text(s, 7, &node.language)?;
-            self.opt(s, 8, node.parent_name.as_deref())?;
-            self.opt(s, 9, node.params.as_deref())?;
-            self.opt(s, 10, node.return_type.as_deref())?;
-            self.opt(s, 11, node.modifiers.as_deref())?;
+            self.text(b, s, 7, &node.language)?;
+            self.opt(b, s, 8, node.parent_name.as_deref())?;
+            self.opt(b, s, 9, node.params.as_deref())?;
+            self.opt(b, s, 10, node.return_type.as_deref())?;
+            self.opt(b, s, 11, node.modifiers.as_deref())?;
             s.bind_i64(12, i64::from(node.is_test))?;
-            self.text(s, 13, &file.hash)?;
-            self.text(s, 14, &node.extra)?;
-            self.text(s, 15, &row.symbol)?;
-            self.opt(s, 16, row.docstring.as_deref())?;
-            self.text(s, 17, &row.tokens)?;
+            self.text(b, s, 13, &file.hash)?;
+            self.text(b, s, 14, &node.extra)?;
+            self.text(b, s, 15, &row.symbol)?;
+            self.opt(b, s, 16, row.docstring.as_deref())?;
+            self.text(b, s, 17, &row.tokens)?;
             s.bind_f64(18, now)?;
             s.run()?;
         }
         let s = &self.insert;
         for row in &plan.edges {
             let d = &row.draft;
-            self.text(s, 1, &d.kind)?;
-            self.text(s, 2, &d.source)?;
-            self.text(s, 3, &d.target)?;
-            self.text(s, 4, &d.file_path)?;
+            self.text(b, s, 1, &d.kind)?;
+            self.text(b, s, 2, &d.source)?;
+            self.text(b, s, 3, &d.target)?;
+            self.text(b, s, 4, &d.file_path)?;
             s.bind_i64(5, d.line)?;
-            self.text(s, 6, &row.extra_text)?;
+            self.text(b, s, 6, &row.extra_text)?;
             s.bind_f64(7, row.confidence)?;
-            self.text(s, 8, &row.tier)?;
+            self.text(b, s, 8, &row.tier)?;
             s.bind_f64(9, now)?;
             s.run()?;
         }
@@ -740,25 +1074,20 @@ impl FreshStore {
                     exact: Rows::new(db, EXACT_SQL, &paths)?,
                     paths: &paths,
                 };
-                let writer = Writer {
-                    upsert: Stmt::prepare(db, NODE_UPSERT_SQL)?,
-                    insert: Stmt::prepare(db, EDGE_INSERT_SQL)?,
-                    delete_edges: Stmt::prepare(db, "DELETE FROM edges WHERE file_path = ?")?,
-                    paths: &paths,
-                };
+                let writer = Writer::new(db, &paths)?;
                 let mut stored = 0;
                 for (blob, stem) in blobs.iter().zip(&stems) {
                     let Some(blob) = blob else { break };
-                    let Ok(file) = rows::decode(blob) else { break };
+                    let Ok(mut file) = rows::decode(blob) else { break };
                     if state.known.contains(&file.path) {
                         break;
                     }
-                    let plan = match plan_file(&file, stem, &lookups) {
+                    let plan = match plan_file(&mut file, stem, &[], &lookups) {
                         Ok(plan) => plan,
                         Err(Fail::Back) => break,
                         Err(error) => return Err(error),
                     };
-                    writer.write(&file, &plan, !state.bulk_active)?;
+                    writer.write(&file, &plan, false, !state.bulk_active)?;
                     if plan.foreign_edges {
                         state.bulk_active = false;
                     }
@@ -769,4 +1098,55 @@ impl FreshStore {
             })
         }))
     }
+}
+
+fn lookups_of<'p>(db: *mut ffi::sqlite3, paths: &'p Paths) -> R<Lookups<'p>> {
+    Ok(Lookups {
+        range: Rows::new(db, RANGE_SQL, paths)?,
+        exact: Rows::new(db, EXACT_SQL, paths)?,
+        paths,
+    })
+}
+
+/// Stages `_replace_file_data` for one file of a graph that may hold rows
+/// under its path. The job returns -1 when Python must store the file (it
+/// has then written nothing), else 1 when an edge row is filed under another
+/// path and 0 when none is. *delete_edges*: whether to run the edge DELETE.
+#[pyfunction]
+pub fn stage_store_file(blob: Vec<u8>, stem: String, codec: CodecFields, delete_edges: bool) -> PyResult<i64> {
+    let paths = paths_from(codec);
+    stage(Box::new(move |db| {
+        run_job(|| {
+            let mut file = rows::decode(&blob).map_err(|_| Fail::Back)?;
+            let old = old_rows(db, &paths, &file.path)?;
+            let lookups = lookups_of(db, &paths)?;
+            let plan = plan_file(&mut file, &stem, &old, &lookups)?;
+            drop(lookups);
+            Writer::new(db, &paths)?.write(&file, &plan, true, delete_edges)?;
+            Ok(i64::from(plan.foreign_edges))
+        })
+    }))
+}
+
+/// Stages `_replace_file_edges` for the file of *blob* (its edges; its node
+/// rows stay). Returns as [`stage_store_file`] does.
+#[pyfunction]
+pub fn stage_store_edges(blob: Vec<u8>, codec: CodecFields, delete_edges: bool) -> PyResult<i64> {
+    let paths = paths_from(codec);
+    stage(Box::new(move |db| {
+        run_job(|| {
+            let mut file = rows::decode(&blob).map_err(|_| Fail::Back)?;
+            if !file.nodes.is_empty() {
+                return Err(Fail::Back);
+            }
+            let collisions = stored_collisions(db, &paths, &file.path)?;
+            let lookups = lookups_of(db, &paths)?;
+            let (edges, foreign_edges) =
+                plan_edges(std::mem::take(&mut file.edges), &file.path, &collisions, &lookups)?;
+            drop(lookups);
+            let plan = Plan { nodes: Vec::new(), edges, foreign_edges };
+            Writer::new(db, &paths)?.write(&file, &plan, false, delete_edges)?;
+            Ok(i64::from(foreign_edges))
+        })
+    }))
 }
