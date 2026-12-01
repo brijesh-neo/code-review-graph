@@ -21,7 +21,7 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache, partial, wraps
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, NamedTuple, Optional
@@ -166,6 +166,86 @@ def _make_executor(max_workers: int):
         initializer=seed_parser_probe_results,
         initargs=(parser_probe_results(),),
     )
+
+
+def _seed_probe_results_when_ready(queue: Any, timeout: float) -> None:
+    """Worker initializer: take the parent's probe results once it has them.
+
+    The worker imports its modules while the parent still probes grammars.
+    Without results in time it seeds nothing and probes what it needs itself.
+    """
+    import queue as queue_mod
+
+    from .parser import seed_parser_probe_results
+
+    try:
+        results = queue.get(timeout=timeout)
+    except (queue_mod.Empty, OSError, EOFError, ValueError):
+        return
+    seed_parser_probe_results(results)
+
+
+@contextmanager
+def _probed_executor(
+    parser: Any, rel_paths: list[str], max_workers: int,
+) -> Iterator[concurrent.futures.Executor]:
+    """Probe the grammars *rel_paths* need, then hand out the parse executor.
+
+    Process workers start before the probe and take its results through a
+    queue, so the probe runs while they start up.
+    """
+    if _select_executor_kind() == "thread" or not rel_paths:
+        _prewarm_parser_probes(parser, rel_paths)
+        with _make_executor(max_workers) as executor:
+            yield executor
+        return
+    import multiprocessing
+
+    from .parser import _parser_load_timeout_seconds, parser_probe_results
+
+    context = multiprocessing.get_context()
+    queue = context.Queue()
+    workers = min(max_workers, len(rel_paths))
+    # Every probe this run may start one after another, plus spare time.
+    timeout = 2 * _parser_load_timeout_seconds() + 60.0
+    try:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=max_workers,
+            mp_context=context,
+            initializer=_seed_probe_results_when_ready,
+            initargs=(queue, timeout),
+        ) as executor:
+            # The probe waits on its own child process while this thread
+            # starts the workers: a pool starts a process per submitted task
+            # until it is full.
+            failure: list[BaseException] = []
+
+            def probe() -> None:
+                try:
+                    _prewarm_parser_probes(parser, rel_paths)
+                except BaseException as exc:  # re-raised below
+                    failure.append(exc)
+
+            prober = threading.Thread(target=probe, name="crg-grammar-probe", daemon=True)
+            prober.start()
+            try:
+                for _ in range(workers):
+                    executor.submit(int)
+            finally:
+                prober.join()
+                results = parser_probe_results()
+                for _ in range(max_workers):
+                    queue.put(results)
+            if failure:
+                raise failure[0]
+            yield executor
+            # Every result is in: the idle workers exit in the background
+            # instead of holding up the store (the exit joins them).
+            executor.shutdown(wait=False)
+    finally:
+        # The workers are gone; copies no worker took need not reach the pipe.
+        queue.cancel_join_thread()
+        queue.close()
 
 logger = logging.getLogger(__name__)
 
@@ -3576,9 +3656,8 @@ def full_build(
             # thread for MCP stdio to avoid pipe-handle inheritance deadlocks and
             # orphan workers (issues #46, #136, PR #615). Override via
             # CRG_PARSE_EXECUTOR env.
-            _prewarm_parser_probes(parser, files)
             args_list = [(rel_path, str(repo_root), *summary_args) for rel_path in files]
-            with _make_executor(_MAX_PARSE_WORKERS) as executor:
+            with _probed_executor(parser, files, _MAX_PARSE_WORKERS) as executor:
                 # Rows the native extractor wrote go to the native store as
                 # they came from the worker, without NodeInfo objects here.
                 blobs = store.takes_rows_blobs() and not followed_dirs
@@ -5053,9 +5132,8 @@ def incremental_update(
                 total_edges += len(edges)
         else:
             # See full-build comment above for executor kind rationale.
-            _prewarm_parser_probes(parser, to_parse)
             args_list: list[tuple[str, ...]] = [(rel_path, str(repo_root)) for rel_path in to_parse]
-            with _make_executor(_MAX_PARSE_WORKERS) as executor:
+            with _probed_executor(parser, to_parse, _MAX_PARSE_WORKERS) as executor:
                 for rel_path, nodes, edges, error, fhash in _parse_results(
                     executor, args_list, 20,
                 ):
