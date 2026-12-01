@@ -328,6 +328,15 @@ impl Node {
         }
     }
 
+    /// `parser._is_in_static_dead_guard`: whether this node sits in the
+    /// consequence of an `if (false)` / `if (0)` (Go, JS, TS) or in a C/C++
+    /// `#if 0` / `#elif 0` branch other than its `#else`. Same rules, walked
+    /// natively instead of one Python attribute lookup per ancestor.
+    fn in_static_dead_guard(&self, py: Python<'_>) -> bool {
+        let source = self.tree.source.bind(py).as_bytes();
+        static_dead_guard(self.ts(), source)
+    }
+
     fn __hash__(&self) -> u64 {
         self.ts().id() as u64
     }
@@ -341,6 +350,54 @@ impl Node {
             node.kind(), start.row, start.column, end.row, end.column,
         )
     }
+}
+
+fn statically_false(cond: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    match cond.kind() {
+        "parenthesized_expression" => match cond.named_child(0) {
+            Some(inner) => statically_false(inner, source),
+            None => false,
+        },
+        "false" => true,
+        "number" => source.get(cond.start_byte()..cond.end_byte()) == Some(b"0".as_slice()),
+        _ => false,
+    }
+}
+
+fn same_span(a: tree_sitter::Node<'_>, b: tree_sitter::Node<'_>) -> bool {
+    a.start_byte() == b.start_byte() && a.end_byte() == b.end_byte()
+}
+
+fn dead_guard_child(parent: tree_sitter::Node<'_>, child: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    match parent.kind() {
+        "if_statement" => {
+            match (parent.child_by_field_name("condition"), parent.child_by_field_name("consequence")) {
+                (Some(cond), Some(cons)) => statically_false(cond, source) && same_span(child, cons),
+                _ => false,
+            }
+        }
+        "preproc_if" | "preproc_elif" => {
+            let Some(cond) = parent.child_by_field_name("condition") else { return false };
+            if cond.kind() != "number_literal"
+                || source.get(cond.start_byte()..cond.end_byte()) != Some(b"0".as_slice())
+            {
+                return false;
+            }
+            !matches!(parent.child_by_field_name("alternative"), Some(alt) if same_span(child, alt))
+        }
+        _ => false,
+    }
+}
+
+fn static_dead_guard(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let mut child = node;
+    while let Some(parent) = child.parent() {
+        if dead_guard_child(parent, child, source) {
+            return true;
+        }
+        child = parent;
+    }
+    false
 }
 
 #[pymodule]

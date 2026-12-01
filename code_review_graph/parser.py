@@ -18043,7 +18043,11 @@ class CodeParser:
         # whose if (false) stays live.
         if language == "rust" and _is_in_rust_dead_guard(child):
             return True
-        if language != "python" and _is_in_static_dead_guard(child):
+        if language != "python" and (
+            child.in_static_dead_guard()
+            if fast_parser.is_fast_node(child)
+            else _is_in_static_dead_guard(child)
+        ):
             return True
 
         call_name = self._get_call_name(child, language, source)
