@@ -3138,15 +3138,17 @@ def find_dependents(
 
 
 def _parse_single_file(
-    args: tuple[str, ...],
-) -> tuple[str, list, list, str | None, str]:
+    args: tuple[str, ...], blobs: bool = False,
+) -> tuple[str, Any, Any, str | None, str]:
     """Parse one file in a process- or thread-pool worker.
 
     *args* is ``(rel_path, repo_root)``, optionally followed by the directory
     and fingerprint a build saves comparison summaries under (see
     :func:`_save_build_summary`).
 
-    Returns ``(rel_path, nodes, edges, error_or_none, file_hash)``.
+    Returns ``(rel_path, nodes, edges, error_or_none, file_hash)``. With
+    *blobs*, a file the native extractor parsed comes back as
+    ``(rel_path, RowsBlob, None, None, file_hash)`` for the native store.
     Must be a module-level function so ``ProcessPoolExecutor`` can
     serialise it across processes.
     """
@@ -3172,16 +3174,22 @@ def _parse_single_file(
 
                 use_parser_probe_record(Path(summary_dir).parent / _PARSER_PROBE_RECORD_NAME)
         blob = _python_rows_blob(parser, abs_path, raw, fhash)
+        rows = None
         if blob is not None:
-            from .fast_parser import rows_to_infos
+            from .fast_parser import rows_blob, rows_to_infos
 
-            _, _, nodes, edges = rows_to_infos(blob)
+            if blobs:
+                rows = rows_blob(blob)
+            if summary_dir is not None or rows is None:
+                _, _, nodes, edges = rows_to_infos(blob)
         else:
             nodes, edges = parser.parse_bytes(abs_path, raw)
         if summary_dir is not None:
             _save_build_summary(
                 parser, abs_path, raw, fhash, Path(summary_dir), fingerprint, nodes, edges,
             )
+        if rows is not None:
+            return (rel_path, rows, None, None, fhash)
         return (rel_path, nodes, edges, None, fhash)
     except Exception as e:
         return (rel_path, [], [], str(e), "")
@@ -3255,6 +3263,7 @@ def _save_build_summary(
 def _parse_chunk_sharing_caches(
     args_chunk: list[tuple[str, ...]],
     seed: list,
+    blobs: bool = False,
 ) -> tuple[list, int, list]:
     """Parse *args_chunk* in a process worker that shares its module caches.
 
@@ -3268,7 +3277,10 @@ def _parse_chunk_sharing_caches(
     if shared is None:
         shared = _PARSE_WORKER_STATE.shared_cache_keys = set()
     seed_python_module_caches(seed, shared)
-    results = [_parse_single_file(args) for args in args_chunk]
+    if blobs:
+        results = [_parse_single_file(args, blobs=True) for args in args_chunk]
+    else:
+        results = [_parse_single_file(args) for args in args_chunk]
     return results, os.getpid(), python_module_cache_entries(shared)
 
 
@@ -3315,7 +3327,8 @@ def _parse_sharing_caches(
     args_list: list[tuple[str, ...]],
     chunksize: int,
     workers: int,
-) -> Iterator[tuple[str, list, list, str | None, str]]:
+    blobs: bool = False,
+) -> Iterator[tuple[str, Any, Any, str | None, str]]:
     """``executor.map(_parse_single_file, args_list)`` that shares module caches.
 
     Each process worker would otherwise read and summarise the same imported
@@ -3352,6 +3365,7 @@ def _parse_sharing_caches(
                         chunk_index = order[next_chunk]
                         future = executor.submit(
                             _parse_chunk_sharing_caches, chunks[chunk_index], log[start:],
+                            blobs,
                         )
                         in_flight[future] = len(log)
                         futures[chunk_index] = future
@@ -3397,12 +3411,19 @@ def _parse_results(
     executor: concurrent.futures.Executor,
     args_list: list[tuple[str, ...]],
     chunksize: int,
-) -> Iterator[tuple[str, list, list, str | None, str]]:
-    """Parse *args_list* on *executor*, sharing module caches under the fast engine."""
+    blobs: bool = False,
+) -> Iterator[tuple[str, Any, Any, str | None, str]]:
+    """Parse *args_list* on *executor*, sharing module caches under the fast engine.
+
+    With *blobs*, natively parsed files come back as a ``RowsBlob`` (see
+    :func:`_parse_single_file`).
+    """
     from .parser import fast_engine_enabled
 
     if fast_engine_enabled() and isinstance(executor, concurrent.futures.ProcessPoolExecutor):
-        return _parse_sharing_caches(executor, args_list, chunksize, _MAX_PARSE_WORKERS)
+        return _parse_sharing_caches(
+            executor, args_list, chunksize, _MAX_PARSE_WORKERS, blobs,
+        )
     return executor.map(_parse_single_file, args_list, chunksize=chunksize)
 
 
@@ -3555,8 +3576,11 @@ def full_build(
             _prewarm_parser_probes(parser, files)
             args_list = [(rel_path, str(repo_root), *summary_args) for rel_path in files]
             with _make_executor(_MAX_PARSE_WORKERS) as executor:
+                # Rows the native extractor wrote go to the native store as
+                # they came from the worker, without NodeInfo objects here.
+                blobs = store.takes_rows_blobs() and not followed_dirs
                 for i, (rel_path, nodes, edges, error, fhash) in enumerate(
-                    _parse_results(executor, args_list, 4),
+                    _parse_results(executor, args_list, 4, blobs),
                     1,
                 ):
                     if error:
@@ -3566,12 +3590,17 @@ def full_build(
                             cpp_errors.add(str(rel_path))
                         continue
                     full_path = repo_root / rel_path
-                    _relink_edges(edges, repo_root, followed_dirs)
-                    pending.append((str(full_path), nodes, edges, fhash))
+                    if edges is None:
+                        pending.append((str(full_path), nodes, [], fhash))
+                        total_nodes += nodes.node_count
+                        total_edges += nodes.edge_count
+                    else:
+                        _relink_edges(edges, repo_root, followed_dirs)
+                        pending.append((str(full_path), nodes, edges, fhash))
+                        total_nodes += len(nodes)
+                        total_edges += len(edges)
                     if len(pending) >= STORE_BATCH_FILES:
                         flush()
-                    total_nodes += len(nodes)
-                    total_edges += len(edges)
                     if i % 200 == 0 or i == file_count:
                         logger.info("Progress: %d/%d files parsed", i, file_count)
 
