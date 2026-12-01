@@ -334,7 +334,7 @@ impl Node {
     /// natively instead of one Python attribute lookup per ancestor.
     fn in_static_dead_guard(&self, py: Python<'_>) -> bool {
         let source = self.tree.source.bind(py).as_bytes();
-        static_dead_guard(self.ts(), source)
+        static_dead_guard(self.tree.tree.root_node(), self.ts(), source)
     }
 
     fn __hash__(&self) -> u64 {
@@ -389,13 +389,17 @@ fn dead_guard_child(parent: tree_sitter::Node<'_>, child: tree_sitter::Node<'_>,
     }
 }
 
-fn static_dead_guard(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
-    let mut child = node;
-    while let Some(parent) = child.parent() {
+/// Checks every parent-child edge from the root down to *node*. One descent
+/// with `child_with_descendant` instead of `parent()` per ancestor, which in
+/// tree-sitter is itself a descent from the root.
+fn static_dead_guard(root: tree_sitter::Node<'_>, node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let mut parent = root;
+    while parent != node {
+        let Some(child) = parent.child_with_descendant(node) else { return false };
         if dead_guard_child(parent, child, source) {
             return true;
         }
-        child = parent;
+        parent = child;
     }
     false
 }

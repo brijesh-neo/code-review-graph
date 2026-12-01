@@ -61,6 +61,9 @@ class NpmAliasResolver:
         self._path_is_indexed = path_is_indexed
         self._manifest_cache: dict[Path, Optional[dict]] = {}
         self._alias_cache: dict[Path, dict[str, str]] = {}
+        # The same answers per importer directory as spelled, which skips the
+        # ``resolve()`` of that directory on every import after the first.
+        self._file_dir_cache: dict[str, dict[str, str]] = {}
         self._package_roots: Optional[dict[str, list[Path]]] = None
 
     def governs(self, import_str: str, file_path: str) -> bool:
@@ -133,6 +136,9 @@ class NpmAliasResolver:
         ordinary dependency there hides an ``npm:`` alias of the same name
         further up, and the import stays external.
         """
+        raw_dir = os.path.dirname(file_path)
+        if raw_dir in self._file_dir_cache:
+            return self._file_dir_cache[raw_dir]
         try:
             start = Path(file_path).parent.resolve()
         except (OSError, ValueError, RuntimeError):
@@ -140,6 +146,7 @@ class NpmAliasResolver:
 
         cache_key = start
         if cache_key in self._alias_cache:
+            self._file_dir_cache[raw_dir] = self._alias_cache[cache_key]
             return self._alias_cache[cache_key]
 
         declared: dict[str, str] = {}
@@ -173,6 +180,7 @@ class NpmAliasResolver:
             if specification.startswith("npm:")
         }
         self._alias_cache[cache_key] = aliases
+        self._file_dir_cache[raw_dir] = aliases
         return aliases
 
     def _local_package_roots(self) -> dict[str, list[Path]]:
