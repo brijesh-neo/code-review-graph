@@ -59,14 +59,14 @@ def extract_code(rev: str) -> None:
     archive.unlink()
 
 
-def run(args: list[str], data_dir: Path, code: Path) -> float:
+def run(args: list[str], data_dir: Path, code: Path, extra_env: dict | None = None) -> float:
     # ``-P`` keeps the checked-out commit's own package (the cwd) off sys.path.
     # Set iteration order follows string hashes, which Python varies per process;
     # update visits some files in set order, which decides row ids and so the
     # community ids. One fixed seed for both sides leaves only the code to differ.
     env = {
         **os.environ, "CRG_DATA_DIR": str(data_dir), "PYTHONPATH": str(code),
-        "PYTHONHASHSEED": "0",
+        "PYTHONHASHSEED": "0", **(extra_env or {}),
     }
     t = time.perf_counter()
     done = subprocess.run(
@@ -138,6 +138,10 @@ def main() -> None:
         "--new-code", choices=("checkout", "base"), default="checkout",
         help="'base' runs the baseline code twice, to see what varies between runs",
     )
+    ap.add_argument(
+        "--new-fast", action="store_true",
+        help="run only the new side with CRG_FAST_ENGINE=1 (old code may not load the new wheel)",
+    )
     ap.add_argument("--work", type=Path, default=WORK, help="scratch directory")
     a = ap.parse_args()
     _set_work(a.work.resolve())
@@ -160,7 +164,8 @@ def main() -> None:
     for i, commit in enumerate(commits, 1):
         _git("checkout", "-q", "--detach", "--force", commit, cwd=REPO)
         command = ["build"] if i == 1 else ["update"]
-        times = {k: run(command, data[k], code[k]) for k in ("base", "new")}
+        env = {"base": {}, "new": {"CRG_FAST_ENGINE": "1"} if a.new_fast else {}}
+        times = {k: run(command, data[k], code[k], env[k]) for k in ("base", "new")}
         base_dumps = dump(data["base"], "base")
         new_dumps = dump(data["new"], "new")
         same = all(b.read_bytes() == n.read_bytes() for b, n in zip(base_dumps, new_dumps))
