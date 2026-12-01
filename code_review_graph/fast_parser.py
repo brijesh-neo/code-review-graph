@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from .parser import CodeParser, EdgeInfo
 
 
@@ -469,6 +471,38 @@ class RowsBlob:
         """The rows as ``NodeInfo`` and ``EdgeInfo`` lists."""
         _, _, nodes, edges = rows_to_infos(self.blob)
         return nodes, edges
+
+
+_JSTS_LANGUAGES = frozenset({"javascript", "typescript", "tsx"})
+
+
+def jsts_rows_blob(
+    parser: CodeParser, path: Path, source: bytes, file_hash: str, nodes: list, edges: list,
+) -> Optional[RowsBlob]:
+    """*nodes* and *edges* of the JS/TS file *path* encoded for the native store.
+
+    None unless the fast engine parsed the file natively, or when a value
+    cannot be encoded; the caller then hands the lists over as before.
+    """
+    from .parser import fast_engine_enabled
+
+    if not fast_engine_enabled() or type(nodes) is not list or type(edges) is not list:
+        return None
+    language = parser.detect_language(path, source)
+    if language not in _JSTS_LANGUAGES:
+        return None
+    ts_parser = parser._get_parser(language)
+    if ts_parser is None or type(ts_parser).__module__ != "crg_fast":
+        return None
+    import crg_fast
+
+    from .constants import normalize_file_path
+
+    try:
+        blob = crg_fast.file_rows_blob(normalize_file_path(path), nodes, edges, file_hash)
+    except (TypeError, ValueError):
+        return None
+    return rows_blob(blob) if blob is not None else None
 
 
 def rows_blob(blob: bytes) -> RowsBlob:
