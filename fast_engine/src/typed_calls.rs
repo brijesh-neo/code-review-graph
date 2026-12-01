@@ -14,7 +14,7 @@ use pyo3::types::{PyDict, PyFrozenSet, PySet};
 use crate::Node;
 use crate::python_receivers::{truthy, Walk};
 
-type TsNode<'a> = tree_sitter::Node<'a>;
+type TsNode<'a> = crate::arena::ANode<'a>;
 
 struct Kinds {
     class_types: HashSet<String>,
@@ -50,7 +50,7 @@ impl<'py, 'a> Walk<'py, 'a> {
             return Ok(());
         }
         let py = self.py;
-        let kind = node.kind();
+        let kind = node.k();
         if kinds.class_types.contains(kind) {
             let fields = self
                 .call(intern!(py, "class_typed_fields"), (self.wrap(node)?,))?
@@ -179,7 +179,7 @@ pub fn typed_call_walk<'py>(
         python: walk.callbacks.hasattr(intern!(py, "native_python"))?,
     };
     let lookups = Lookups { import_map, defined_names };
-    let ts_root = unsafe { tree_sitter::Node::from_raw(node.raw.0) };
+    let ts_root = node.tree.arena().node(node.raw.0);
     walk.typed_walk(ts_root, &PyDict::new(py), &PyDict::new(py), 0, &kinds, &lookups)
 }
 
@@ -192,13 +192,13 @@ pub fn type_parameter_names<'py>(
     let node = root.get();
     let source = node.tree.source.bind(py).as_bytes();
     let names = PySet::empty(py)?;
-    let mut stack = vec![unsafe { tree_sitter::Node::from_raw(node.raw.0) }];
+    let mut stack = vec![node.tree.arena().node(node.raw.0)];
     while let Some(current) = stack.pop() {
-        if current.kind() == "type_parameter" {
+        if current.k() == "type_parameter" {
             let mut cursor = current.walk();
             let name = current
                 .named_children(&mut cursor)
-                .find(|child| matches!(child.kind(), "type_identifier" | "identifier"));
+                .find(|child| matches!(child.k(), "type_identifier" | "identifier"));
             if let Some(name) = name {
                 let end = name.end_byte().min(source.len());
                 let start = name.start_byte().min(end);

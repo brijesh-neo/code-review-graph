@@ -21,7 +21,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use crate::rows;
 use crate::{Node, TreeData};
 
-type TsNode<'a> = tree_sitter::Node<'a>;
+type TsNode<'a> = crate::arena::ANode<'a>;
 
 const NAME_TYPES: &[&str] = &[
     "identifier", "name", "type_identifier", "property_identifier",
@@ -382,9 +382,9 @@ impl<'py, 'a> Extractor<'py, 'a> {
     fn decorators(&self, node: TsNode<'_>) -> Vec<String> {
         let mut names = Vec::new();
         if let Some(parent) = node.parent() {
-            if parent.kind() == "decorated_definition" {
+            if parent.k() == "decorated_definition" {
                 for sibling in children(parent) {
-                    if sibling.kind() == "decorator" {
+                    if sibling.k() == "decorator" {
                         let text = self.text(sibling);
                         names.push(py_strip(text.trim_start_matches('@')).to_string());
                     }
@@ -397,16 +397,16 @@ impl<'py, 'a> Extractor<'py, 'a> {
     fn name(&self, node: TsNode<'_>) -> Option<String> {
         children(node)
             .into_iter()
-            .find(|c| NAME_TYPES.contains(&c.kind()))
+            .find(|c| NAME_TYPES.contains(&c.k()))
             .map(|c| self.text(c))
     }
 
     fn docstring(&self, node: TsNode<'_>) -> PyResult<Option<String>> {
-        let Some(body) = node.child_by_field_name("body") else { return Ok(None) };
+        let Some(body) = node.field("body") else { return Ok(None) };
         let mut cursor = body.walk();
-        let statement = body.named_children(&mut cursor).find(|c| c.kind() != "comment");
+        let statement = body.named_children(&mut cursor).find(|c| c.k() != "comment");
         let Some(mut expression) = statement else { return Ok(None) };
-        if expression.kind() == "expression_statement" {
+        if expression.k() == "expression_statement" {
             let mut cursor = expression.walk();
             let named: Vec<_> = expression.named_children(&mut cursor).collect();
             if named.len() != 1 {
@@ -414,7 +414,7 @@ impl<'py, 'a> Extractor<'py, 'a> {
             }
             expression = named[0];
         }
-        let raw = match expression.kind() {
+        let raw = match expression.k() {
             "string" => {
                 let end = expression.end_byte().min(self.source.len());
                 let start = expression.start_byte().min(end);
@@ -447,7 +447,7 @@ impl<'py, 'a> Extractor<'py, 'a> {
             return Ok(());
         }
         for child in children(root) {
-            let kind = child.kind();
+            let kind = child.k();
             match kind {
                 "class_definition" => {
                     if self.class(child, enclosing_class, depth)? {
@@ -519,9 +519,9 @@ impl<'py, 'a> Extractor<'py, 'a> {
         let qualified = self.qualify(&name, class_parent.as_deref());
         self.edge("CONTAINS", self.file.clone(), qualified.clone(), at, Extra::default());
         for part in children(child) {
-            if part.kind() == "argument_list" {
+            if part.k() == "argument_list" {
                 for arg in children(part) {
-                    if matches!(arg.kind(), "identifier" | "attribute") {
+                    if matches!(arg.k(), "identifier" | "attribute") {
                         let base = self.text(arg);
                         self.edge("INHERITS", qualified.clone(), base, at, Extra::default());
                     }
@@ -559,11 +559,11 @@ impl<'py, 'a> Extractor<'py, 'a> {
             None => None,
         };
         let parts = children(child);
-        let params = parts.iter().find(|c| PARAM_TYPES.contains(&c.kind())).map(|c| self.text(*c));
+        let params = parts.iter().find(|c| PARAM_TYPES.contains(&c.k())).map(|c| self.text(*c));
         let mut return_type =
-            parts.iter().find(|c| RETURN_TYPES.contains(&c.kind())).map(|c| self.text(*c));
+            parts.iter().find(|c| RETURN_TYPES.contains(&c.k())).map(|c| self.text(*c));
         if return_type.is_none() {
-            if let Some(i) = parts.iter().position(|c| c.kind() == "->") {
+            if let Some(i) = parts.iter().position(|c| c.k() == "->") {
                 return_type = parts.get(i + 1).map(|c| self.text(*c));
             }
         }
@@ -617,11 +617,11 @@ impl<'py, 'a> Extractor<'py, 'a> {
 
     fn call_name(&self, node: TsNode<'_>) -> Option<String> {
         let first = node.child(0)?;
-        match first.kind() {
+        match first.k() {
             "identifier" | "simple_identifier" | "function" => Some(self.text(first)),
             kind if MEMBER_TYPES.contains(&kind) => {
                 let parts = children(first);
-                match parts.iter().rev().find(|c| MEMBER_NAME_TYPES.contains(&c.kind())) {
+                match parts.iter().rev().find(|c| MEMBER_NAME_TYPES.contains(&c.k())) {
                     Some(c) => Some(self.text(*c)),
                     None => Some(self.text(first)),
                 }
@@ -634,27 +634,27 @@ impl<'py, 'a> Extractor<'py, 'a> {
 
     /// `_get_member_call_receiver_method` for Python.
     fn receiver_method(&self, node: TsNode<'_>) -> (Option<String>, Option<String>) {
-        let callee = node.child_by_field_name("function").or_else(|| node.child(0));
+        let callee = node.field("function").or_else(|| node.child(0));
         let Some(callee) = callee else { return (None, None) };
-        if !matches!(callee.kind(), "attribute" | "member_expression") {
+        if !matches!(callee.k(), "attribute" | "member_expression") {
             return (None, None);
         }
-        let object = callee.child_by_field_name("object");
+        let object = callee.field("object");
         let property = callee
-            .child_by_field_name("attribute")
-            .or_else(|| callee.child_by_field_name("property"));
+            .field("attribute")
+            .or_else(|| callee.field("property"));
         let (Some(object), Some(property)) = (object, property) else { return (None, None) };
         let method = self.text(property);
-        if matches!(object.kind(), "identifier" | "simple_identifier" | "self" | "this") {
+        if matches!(object.k(), "identifier" | "simple_identifier" | "self" | "this") {
             return (Some(self.text(object)), Some(method));
         }
-        if matches!(object.kind(), "attribute" | "member_expression") {
-            let root = object.child_by_field_name("object");
+        if matches!(object.k(), "attribute" | "member_expression") {
+            let root = object.field("object");
             let field = object
-                .child_by_field_name("attribute")
-                .or_else(|| object.child_by_field_name("property"));
+                .field("attribute")
+                .or_else(|| object.field("property"));
             if let (Some(root), Some(field)) = (root, field) {
-                if matches!(root.kind(), "identifier" | "self" | "this") {
+                if matches!(root.k(), "identifier" | "self" | "this") {
                     let text = &self.source[root.start_byte()..root.end_byte()];
                     if text == b"self" || text == b"this" {
                         return (Some(self.text(field)), Some(method));
@@ -732,15 +732,15 @@ impl<'py, 'a> Extractor<'py, 'a> {
         let parts = children(child);
         match kind {
             "pair" => {
-                let value = parts.iter().rev().find(|c| !matches!(c.kind(), ":" | "," | "comment"));
-                if let Some(value) = value.filter(|v| v.kind() == "identifier") {
+                let value = parts.iter().rev().find(|c| !matches!(c.k(), ":" | "," | "comment"));
+                if let Some(value) = value.filter(|v| v.k() == "identifier") {
                     self.reference(self.text(*value), &caller, line(*value))?;
                 }
             }
             "assignment_expression" | "augmented_assignment" | "assignment" => {
                 if parts.len() < 3
                     || !matches!(
-                        parts[0].kind(),
+                        parts[0].k(),
                         "member_expression" | "subscript_expression" | "attribute" | "subscript"
                     )
                 {
@@ -749,24 +749,24 @@ impl<'py, 'a> Extractor<'py, 'a> {
                 let rhs = parts
                     .iter()
                     .rev()
-                    .find(|c| !matches!(c.kind(), "=" | ":" | "," | "comment" | "type_annotation"));
-                if let Some(rhs) = rhs.filter(|r| r.kind() == "identifier") {
+                    .find(|c| !matches!(c.k(), "=" | ":" | "," | "comment" | "type_annotation"));
+                if let Some(rhs) = rhs.filter(|r| r.k() == "identifier") {
                     self.reference(self.text(*rhs), &caller, line(*rhs))?;
                 }
             }
             "array" | "list" => {
-                for part in parts.iter().filter(|c| c.kind() == "identifier") {
+                for part in parts.iter().filter(|c| c.k() == "identifier") {
                     self.reference(self.text(*part), &caller, line(*part))?;
                 }
             }
             _ => {
                 for part in parts {
-                    let node = if part.kind() == "keyword_argument" {
-                        part.child_by_field_name("value")
+                    let node = if part.k() == "keyword_argument" {
+                        part.field("value")
                     } else {
                         Some(part)
                     };
-                    if let Some(node) = node.filter(|n| n.kind() == "identifier") {
+                    if let Some(node) = node.filter(|n| n.k() == "identifier") {
                         self.reference(self.text(node), &caller, line(node))?;
                     }
                 }
@@ -1011,7 +1011,7 @@ pub fn python_extract_rows<'py>(
         nodes: Vec::new(),
         edges: Vec::new(),
     };
-    let ts_root = unsafe { tree_sitter::Node::from_raw(node.raw.0) };
+    let ts_root = node.tree.arena().node(node.raw.0);
     cx.walk(ts_root, 0, &None, &None)?;
     apply_typed(&mut cx.edges, &typed);
     apply_evidence(&mut cx, &found)?;
@@ -1131,14 +1131,14 @@ pub fn python_ambiguous_method_scopes<'py>(
 ) -> PyResult<()> {
     let node = root.get();
     let source = node.tree.source.bind(py).as_bytes();
-    let ts = unsafe { TsNode::from_raw(node.raw.0) };
+    let ts = node.tree.arena().node(node.raw.0);
     let mut scopes: HashMap<String, HashSet<String>> = HashMap::new();
     let mut methods: Vec<(usize, String)> = Vec::new();
     let mut pending: Vec<(TsNode<'_>, String)> = vec![(ts, String::new())];
     while let Some((node, mut scope)) = pending.pop() {
-        let kind = node.kind();
+        let kind = node.k();
         if kind == "class_definition" {
-            let name = children(node).into_iter().find(|c| NAME_TYPES.contains(&c.kind())).map(
+            let name = children(node).into_iter().find(|c| NAME_TYPES.contains(&c.k())).map(
                 |c| {
                     let end = c.end_byte().min(source.len());
                     let start = c.start_byte().min(end);

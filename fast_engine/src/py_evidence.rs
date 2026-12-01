@@ -18,7 +18,7 @@ use pyo3::types::{PyDict, PyString, PyTuple};
 
 use crate::python_receivers::{base_type_name, py_strip, Walk};
 
-type TsNode<'a> = tree_sitter::Node<'a>;
+type TsNode<'a> = crate::arena::ANode<'a>;
 
 const TARGET_PATTERN_TYPES: &[&str] =
     &["list", "list_pattern", "pattern_list", "tuple", "tuple_pattern"];
@@ -283,11 +283,11 @@ impl<'py, 'a> Receivers<'py, 'a> {
 
     /// `_python_binding_target_name`.
     fn binding_target_name(&self, left: TsNode<'_>) -> Option<String> {
-        match left.kind() {
+        match left.k() {
             "identifier" => Some(self.text(left)),
             "attribute" => {
-                let object = left.child_by_field_name("object")?;
-                let attribute = left.child_by_field_name("attribute")?;
+                let object = left.field("object")?;
+                let attribute = left.field("attribute")?;
                 if matches!(self.raw_text(object), b"self" | b"cls") {
                     Some(self.text(attribute))
                 } else {
@@ -317,7 +317,7 @@ impl<'py, 'a> Receivers<'py, 'a> {
         if depth > 8 {
             return;
         }
-        let kind = node.kind();
+        let kind = node.k();
         if kind == "parenthesized_expression" {
             let inner = named_children(node);
             if inner.len() == 1 {
@@ -327,7 +327,7 @@ impl<'py, 'a> Receivers<'py, 'a> {
         }
         if TARGET_PATTERN_TYPES.contains(&kind) {
             for (index, child) in named_children(node).into_iter().enumerate() {
-                if SPLAT_PATTERN_TYPES.contains(&child.kind()) {
+                if SPLAT_PATTERN_TYPES.contains(&child.k()) {
                     return;
                 }
                 path.push(index);
@@ -344,13 +344,13 @@ impl<'py, 'a> Receivers<'py, 'a> {
     /// `_python_target_is_attribute`.
     fn target_is_attribute(&self, left: Option<TsNode<'_>>, name: &str) -> bool {
         let Some(left) = left else { return false };
-        if left.kind() == "attribute" {
+        if left.k() == "attribute" {
             return true;
         }
         named_children(left).into_iter().any(|node| {
-            node.kind() == "attribute"
+            node.k() == "attribute"
                 && node
-                    .child_by_field_name("attribute")
+                    .field("attribute")
                     .is_some_and(|attribute| self.text(attribute) == name)
         })
     }
@@ -368,7 +368,7 @@ impl<'py, 'a> Receivers<'py, 'a> {
             return Ok(annotation_at_path(&text, path).map(annotation_evidence));
         }
         let Some(value) = value else { return Ok(None) };
-        let kind = value.kind();
+        let kind = value.k();
         if kind == "none" {
             return Ok(None);
         }
@@ -395,7 +395,7 @@ impl<'py, 'a> Receivers<'py, 'a> {
 
     /// `_python_call_evidence`.
     fn call_evidence(&self, call: TsNode<'_>, path: &[usize]) -> PyResult<Ev> {
-        let Some(callee) = call.child_by_field_name("function") else {
+        let Some(callee) = call.field("function") else {
             return Ok(Ev::Unknown);
         };
         if let Some(annotation) = self.callee_return_annotation(callee)? {
@@ -418,7 +418,7 @@ impl<'py, 'a> Receivers<'py, 'a> {
         let mut node = node;
         for _ in 0..4 {
             let current = node?;
-            let kind = current.kind();
+            let kind = current.k();
             if SPLAT_PATTERN_TYPES.contains(&kind) || kind == "parenthesized_expression" {
                 let named = named_children(current);
                 node = if named.len() == 1 { Some(named[0]) } else { None };
@@ -434,9 +434,9 @@ impl<'py, 'a> Receivers<'py, 'a> {
         let mut node = node;
         for _ in 0..8 {
             let current = node?;
-            match current.kind() {
+            match current.k() {
                 "identifier" => return Some(self.text(current)),
-                "attribute" => node = current.child_by_field_name("object"),
+                "attribute" => node = current.field("object"),
                 _ => return None,
             }
         }
@@ -447,19 +447,19 @@ impl<'py, 'a> Receivers<'py, 'a> {
     fn constructor_class(&self, callee: Option<TsNode<'_>>) -> Option<String> {
         let callee = Self::unwrap_callee(callee)?;
         let ctx = &self.ctx;
-        if callee.kind() == "identifier" {
+        if callee.k() == "identifier" {
             let name = self.text(callee);
             if ctx.class_names.contains(&name) || ctx.imported_names.contains(&name) {
                 return Some(name);
             }
             return None;
         }
-        if callee.kind() != "attribute" {
+        if callee.k() != "attribute" {
             return None;
         }
-        let attribute = callee.child_by_field_name("attribute")?;
+        let attribute = callee.field("attribute")?;
         let name = self.text(attribute);
-        let root = self.dotted_root(callee.child_by_field_name("object"))?;
+        let root = self.dotted_root(callee.field("object"))?;
         if !ctx.module_bindings.contains_key(&root) && !ctx.imported_names.contains(&root) {
             return None;
         }
@@ -497,7 +497,7 @@ impl<'py, 'a> Receivers<'py, 'a> {
     /// `_python_callee_return_annotation`.
     fn callee_return_annotation(&self, callee: TsNode<'_>) -> PyResult<Option<String>> {
         let ctx = &self.ctx;
-        if callee.kind() == "identifier" {
+        if callee.k() == "identifier" {
             let name = self.text(callee);
             if let Some(local) = ctx.local_returns.get(&name) {
                 return Ok(Some(local.clone()));
@@ -507,15 +507,15 @@ impl<'py, 'a> Receivers<'py, 'a> {
                 _ => Ok(None),
             };
         }
-        if callee.kind() != "attribute" {
+        if callee.k() != "attribute" {
             return Ok(None);
         }
-        let attribute = callee.child_by_field_name("attribute");
-        let object = callee.child_by_field_name("object");
+        let attribute = callee.field("attribute");
+        let object = callee.field("object");
         let (Some(attribute), Some(object)) = (attribute, object) else {
             return Ok(None);
         };
-        if object.kind() != "identifier" {
+        if object.k() != "identifier" {
             return Ok(None);
         }
         match ctx.module_bindings.get(&self.text(object)) {
@@ -576,7 +576,7 @@ impl<'py, 'a> Receivers<'py, 'a> {
         let Some(expression) = expression else { return Ok(None) };
         let ctx = &self.ctx;
         let current_class = scope.current_class.filter(|name| !name.is_empty());
-        if expression.kind() == "identifier" {
+        if expression.k() == "identifier" {
             let name = self.text(expression);
             if Some(name.as_str()) == scope.class_receiver
                 || Some(name.as_str()) == scope.instance_receiver
@@ -594,11 +594,11 @@ impl<'py, 'a> Receivers<'py, 'a> {
                 None => Ok(None),
             };
         }
-        if expression.kind() != "attribute" {
+        if expression.k() != "attribute" {
             return Ok(None);
         }
-        let owner = expression.child_by_field_name("object");
-        let Some(attribute) = expression.child_by_field_name("attribute") else {
+        let owner = expression.field("object");
+        let Some(attribute) = expression.field("attribute") else {
             return Ok(None);
         };
         let Some(Ev::Class(owner_class)) = self.expression_class_evidence(owner, scope)? else {
@@ -607,7 +607,7 @@ impl<'py, 'a> Receivers<'py, 'a> {
         let member = self.text(attribute);
         let is_class_receiver = match (owner, scope.class_receiver) {
             (Some(owner), Some(receiver)) => {
-                owner.kind() == "identifier" && self.text(owner) == receiver
+                owner.k() == "identifier" && self.text(owner) == receiver
             }
             _ => false,
         };
@@ -663,13 +663,13 @@ impl<'py, 'a> Receivers<'py, 'a> {
 
     /// `_python_expression_receiver_evidence`.
     pub(crate) fn expression_receiver_evidence(&self, call: TsNode<'_>) -> PyResult<Option<Ev>> {
-        let Some(callee) = call.child_by_field_name("function") else { return Ok(None) };
-        if callee.kind() != "attribute" {
+        let Some(callee) = call.field("function") else { return Ok(None) };
+        if callee.k() != "attribute" {
             return Ok(None);
         }
-        let Some(object) = callee.child_by_field_name("object") else { return Ok(None) };
-        if object.kind() == "call" {
-            let Some(inner) = object.child_by_field_name("function") else {
+        let Some(object) = callee.field("object") else { return Ok(None) };
+        if object.k() == "call" {
+            let Some(inner) = object.field("function") else {
                 return Ok(None);
             };
             return Ok(self.constructor_class(Some(inner)).map(Ev::Class));
@@ -679,7 +679,7 @@ impl<'py, 'a> Receivers<'py, 'a> {
 
     /// `_python_dotted_module_file`.
     fn dotted_module_file(&self, prefix: TsNode<'_>) -> PyResult<Option<String>> {
-        if prefix.kind() != "attribute" {
+        if prefix.k() != "attribute" {
             return Ok(None);
         }
         match self.dotted_root(Some(prefix)) {
@@ -745,16 +745,16 @@ impl<'py, 'a> Receivers<'py, 'a> {
         if depth > self.max_depth {
             return Ok(());
         }
-        let kind = node.kind();
+        let kind = node.k();
         if node != class_node && kind == "class_definition" {
             return Ok(());
         }
         let nested = in_function || (node != class_node && kind == "function_definition");
         if kind == "as_pattern" {
-            let alias = node.child_by_field_name("alias");
+            let alias = node.field("alias");
             let value = node.child(0);
             if let (Some(alias), Some(value)) = (alias, value) {
-                let target = if alias.kind() == "as_pattern_target" && alias.child_count() > 0 {
+                let target = if alias.k() == "as_pattern_target" && alias.child_count() > 0 {
                     alias.child(0)
                 } else {
                     Some(alias)
@@ -763,11 +763,11 @@ impl<'py, 'a> Receivers<'py, 'a> {
             }
         }
         if kind == "assignment" {
-            if let Some(left) = node.child_by_field_name("left") {
+            if let Some(left) = node.field("left") {
                 self.record_field(
                     Some(left),
-                    node.child_by_field_name("right"),
-                    node.child_by_field_name("type"),
+                    node.field("right"),
+                    node.field("type"),
                     nested,
                     gathered,
                 )?;

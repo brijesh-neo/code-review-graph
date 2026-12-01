@@ -1004,6 +1004,12 @@ def _install_hint_for_probe_failure(detail: str) -> str | None:
     return None
 
 
+@lru_cache(maxsize=8192)
+def _parent_text(file_path: str) -> str:
+    """``str(Path(file_path).parent)``, memoised: module lookups key on it per call."""
+    return str(Path(file_path).parent)
+
+
 def _run_parser_load_probe(grammar: str, timeout_seconds: float) -> bool:
     """Probe one native grammar in a disposable interpreter process."""
     code = (
@@ -21210,7 +21216,7 @@ class CodeParser:
         # Cached beside the module lookups so the same clears drop it. Each
         # miss walks the search roots on disk, and most names are not
         # packages, so the misses are what repeat.
-        cache_key = f"python-namespace:{Path(file_path).parent}:{module}"
+        cache_key = f"python-namespace:{_parent_text(file_path)}:{module}"
         if cache_key in self._module_file_cache:
             cached = self._module_file_cache[cache_key]
             return Path(cached) if cached is not None else None
@@ -22083,7 +22089,7 @@ class CodeParser:
         own directory -- so it is part of the cache key, not just an
         argument. See :class:`_ImportSpec`.
         """
-        caller_dir = str(Path(file_path).parent)
+        caller_dir = _parent_text(file_path)
         prefix = f"{language}:{form}" if form else language
         cache_key = f"{prefix}:{caller_dir}:{module}"
         if cache_key in self._module_file_cache:
@@ -22596,7 +22602,7 @@ class CodeParser:
         # Memoised on the same cache, with the same key shape and eviction
         # cap, as :meth:`_resolve_module_to_file`; the ``go-pkg`` prefix keeps
         # a package directory from colliding with a file resolution.
-        cache_key = f"go-pkg:{Path(file_path).parent}:{module}"
+        cache_key = f"go-pkg:{_parent_text(file_path)}:{module}"
         if cache_key in self._module_file_cache:
             cached = self._module_file_cache[cache_key]
             return Path(cached) if cached else None

@@ -15,7 +15,7 @@ use pyo3::types::{PyString, PyTuple};
 use crate::Node;
 use crate::python_receivers::Walk;
 
-type TsNode<'a> = tree_sitter::Node<'a>;
+type TsNode<'a> = crate::arena::ANode<'a>;
 
 /// The node-type tables of one language, read once per parser.
 #[pyclass(frozen, module = "crg_fast")]
@@ -311,6 +311,6 @@ pub fn extract_walk<'py>(
         defined_names,
         go_receiver_bindings,
     };
-    let ts_root = unsafe { tree_sitter::Node::from_raw(node.raw.0) };
+    let ts_root = node.tree.arena().node(node.raw.0);
     walk.extract_walk(ts_root, depth, plan.get(), &cx)
 }

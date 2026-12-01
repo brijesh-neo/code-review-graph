@@ -19,7 +19,7 @@ use std::collections::HashSet;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFrozenSet, PyTuple};
-use tree_sitter::Node as TsNode;
+use crate::arena::ANode as TsNode;
 
 use crate::Node;
 
@@ -32,7 +32,7 @@ fn position(node: TsNode<'_>) -> Position {
 
 fn named_children<'t>(node: TsNode<'t>) -> Vec<TsNode<'t>> {
     let mut cursor = node.walk();
-    node.named_children(&mut cursor).filter(|c| c.kind() != "comment").collect()
+    node.named_children(&mut cursor).filter(|c| c.k() != "comment").collect()
 }
 
 fn children<'t>(node: TsNode<'t>) -> Vec<TsNode<'t>> {
@@ -51,7 +51,7 @@ impl<'a> Source<'a> {
 
     /// `ast`'s spelling of a dotted name: its identifiers joined by dots.
     fn dotted(&self, node: TsNode<'_>) -> String {
-        if node.kind() != "dotted_name" {
+        if node.k() != "dotted_name" {
             return self.text(node).to_string();
         }
         named_children(node).iter().map(|c| self.text(*c)).collect::<Vec<_>>().join(".")
@@ -75,20 +75,20 @@ fn needs_legacy(source: &Source<'_>, root: TsNode<'_>) -> bool {
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
-        match node.kind() {
+        match node.k() {
             "print_statement" | "exec_statement" => return true,
             "except_clause" | "except_group_clause" => {
-                if children(node).iter().any(|c| c.kind() == ",") {
+                if children(node).iter().any(|c| c.k() == ",") {
                     return true;
                 }
             }
             "raise_statement" => {
-                if named_children(node).iter().any(|c| c.kind() == "expression_list") {
+                if named_children(node).iter().any(|c| c.k() == "expression_list") {
                     return true;
                 }
             }
             "comparison_operator" => {
-                if children(node).iter().any(|c| c.kind() == "<>") {
+                if children(node).iter().any(|c| c.k() == "<>") {
                     return true;
                 }
             }
@@ -112,7 +112,7 @@ fn needs_legacy(source: &Source<'_>, root: TsNode<'_>) -> bool {
                 }
             }
             "parameters" | "lambda_parameters" => {
-                if named_children(node).iter().any(|c| c.kind() == "tuple_pattern") {
+                if named_children(node).iter().any(|c| c.k() == "tuple_pattern") {
                     return true;
                 }
             }
@@ -198,7 +198,7 @@ impl<'a, 's> Bindings<'a, 's> {
     /// A store or delete target: names count, attribute and subscript
     /// targets only for what their parts bind.
     fn target(&mut self, node: TsNode<'_>) {
-        match node.kind() {
+        match node.k() {
             "identifier" => self.add(node),
             "pattern_list" | "tuple_pattern" | "list_pattern" | "tuple" | "list"
             | "expression_list" | "parenthesized_expression" | "list_splat_pattern"
@@ -212,14 +212,14 @@ impl<'a, 's> Bindings<'a, 's> {
     }
 
     fn visit(&mut self, node: TsNode<'_>) {
-        match node.kind() {
+        match node.k() {
             "function_definition" | "class_definition" => {
-                if let Some(name) = node.child_by_field_name("name") {
+                if let Some(name) = node.field("name") {
                     self.add(name);
                 }
             }
             "decorated_definition" => {
-                if let Some(definition) = node.child_by_field_name("definition") {
+                if let Some(definition) = node.field("definition") {
                     self.visit(definition);
                 }
             }
@@ -227,8 +227,8 @@ impl<'a, 's> Bindings<'a, 's> {
             "import_statement" => {
                 let mut cursor = node.walk();
                 for name in node.children_by_field_name("name", &mut cursor) {
-                    if name.kind() == "aliased_import" {
-                        if let Some(alias) = name.child_by_field_name("alias") {
+                    if name.k() == "aliased_import" {
+                        if let Some(alias) = name.field("alias") {
                             self.add(alias);
                         }
                     } else if let Some(first) = named_children(name).first() {
@@ -239,8 +239,8 @@ impl<'a, 's> Bindings<'a, 's> {
             "import_from_statement" | "future_import_statement" => {
                 let mut cursor = node.walk();
                 for name in node.children_by_field_name("name", &mut cursor) {
-                    if name.kind() == "aliased_import" {
-                        if let Some(alias) = name.child_by_field_name("alias") {
+                    if name.k() == "aliased_import" {
+                        if let Some(alias) = name.field("alias") {
                             self.add(alias);
                         }
                     } else {
@@ -251,23 +251,23 @@ impl<'a, 's> Bindings<'a, 's> {
             }
             "global_statement" => {
                 for child in named_children(node) {
-                    if child.kind() == "identifier" {
+                    if child.k() == "identifier" {
                         self.add(child);
                     }
                 }
             }
             "assignment" | "augmented_assignment" => {
-                if let Some(left) = node.child_by_field_name("left") {
+                if let Some(left) = node.field("left") {
                     self.target(left);
                 }
                 for field in ["type", "right"] {
-                    if let Some(part) = node.child_by_field_name(field) {
+                    if let Some(part) = node.field(field) {
                         self.visit(part);
                     }
                 }
             }
             "for_statement" | "for_in_clause" => {
-                let left = node.child_by_field_name("left");
+                let left = node.field("left");
                 if let Some(left) = left {
                     self.target(left);
                 }
@@ -278,10 +278,10 @@ impl<'a, 's> Bindings<'a, 's> {
                 }
             }
             "named_expression" => {
-                if let Some(name) = node.child_by_field_name("name") {
+                if let Some(name) = node.field("name") {
                     self.add(name);
                 }
-                if let Some(value) = node.child_by_field_name("value") {
+                if let Some(value) = node.field("value") {
                     self.visit(value);
                 }
             }
@@ -291,10 +291,10 @@ impl<'a, 's> Bindings<'a, 's> {
                 }
             }
             "with_item" => {
-                let Some(value) = node.child_by_field_name("value") else { return };
-                if value.kind() == "as_pattern" {
+                let Some(value) = node.field("value") else { return };
+                if value.k() == "as_pattern" {
                     for child in named_children(value) {
-                        if child.kind() == "as_pattern_target" {
+                        if child.k() == "as_pattern_target" {
                             for target in named_children(child) {
                                 self.target(target);
                             }
@@ -309,13 +309,13 @@ impl<'a, 's> Bindings<'a, 's> {
             // An ``except ... as name`` or a pattern's capture is not a Name.
             "as_pattern_target" => {}
             "type_alias_statement" => {
-                if let Some(left) = node.child_by_field_name("left") {
+                if let Some(left) = node.field("left") {
                     if let Some(name) = first_identifier(left) {
                         self.add(name);
                     }
                     self.visit(left);
                 }
-                if let Some(right) = node.child_by_field_name("right") {
+                if let Some(right) = node.field("right") {
                     self.visit(right);
                 }
             }
@@ -329,7 +329,7 @@ impl<'a, 's> Bindings<'a, 's> {
 }
 
 fn first_identifier(node: TsNode<'_>) -> Option<TsNode<'_>> {
-    if node.kind() == "identifier" {
+    if node.k() == "identifier" {
         return Some(node);
     }
     named_children(node).into_iter().find_map(first_identifier)
@@ -347,12 +347,12 @@ fn body_bindings(source: &Source<'_>, body: Option<TsNode<'_>>) -> HashSet<Strin
 
 fn parameter_names(source: &Source<'_>, function: TsNode<'_>) -> Vec<String> {
     let mut names = Vec::new();
-    let Some(parameters) = function.child_by_field_name("parameters") else { return names };
+    let Some(parameters) = function.field("parameters") else { return names };
     for parameter in named_children(parameters) {
-        let name = match parameter.kind() {
+        let name = match parameter.k() {
             "identifier" => Some(parameter),
             "default_parameter" | "typed_default_parameter" => {
-                parameter.child_by_field_name("name")
+                parameter.field("name")
             }
             "typed_parameter" | "list_splat_pattern" | "dictionary_splat_pattern" => {
                 first_identifier(parameter)
@@ -373,7 +373,7 @@ fn parameter_names(source: &Source<'_>, function: TsNode<'_>) -> Vec<String> {
 // Static truth and the unreachable-branch walk.
 
 fn unwrap_parens(mut node: TsNode<'_>) -> Option<TsNode<'_>> {
-    while node.kind() == "parenthesized_expression" {
+    while node.k() == "parenthesized_expression" {
         let inner = named_children(node);
         if inner.len() != 1 {
             return None;
@@ -401,7 +401,7 @@ struct Walk<'a, 's> {
 impl<'a, 's> Walk<'a, 's> {
     fn truth(&self, node: TsNode<'_>) -> Option<bool> {
         let node = unwrap_parens(node)?;
-        match node.kind() {
+        match node.k() {
             "true" => Some(true),
             "false" => Some(false),
             "integer" => {
@@ -421,23 +421,23 @@ impl<'a, 's> Walk<'a, 's> {
                 self.names.iter().any(|n| n == text).then_some(false)
             }
             "attribute" => {
-                let attribute = node.child_by_field_name("attribute")?;
+                let attribute = node.field("attribute")?;
                 if self.source.text(attribute) != "TYPE_CHECKING" {
                     return None;
                 }
-                let object = unwrap_parens(node.child_by_field_name("object")?)?;
-                if object.kind() != "identifier" {
+                let object = unwrap_parens(node.field("object")?)?;
+                if object.k() != "identifier" {
                     return None;
                 }
                 let text = self.source.text(object);
                 self.modules.iter().any(|m| m == text).then_some(false)
             }
-            "not_operator" => self.truth(node.child_by_field_name("argument")?).map(|v| !v),
+            "not_operator" => self.truth(node.field("argument")?).map(|v| !v),
             "boolean_operator" => {
-                let left = self.truth(node.child_by_field_name("left")?);
-                let right = self.truth(node.child_by_field_name("right")?);
-                let operator = node.child_by_field_name("operator")?;
-                match operator.kind() {
+                let left = self.truth(node.field("left")?);
+                let right = self.truth(node.field("right")?);
+                let operator = node.field("operator")?;
+                match operator.k() {
                     "and" => {
                         if left == Some(false) || right == Some(false) {
                             Some(false)
@@ -468,7 +468,7 @@ impl<'a, 's> Walk<'a, 's> {
     fn dead_subtree(&mut self, node: TsNode<'_>) {
         let mut stack = vec![node];
         while let Some(current) = stack.pop() {
-            let kind = current.kind();
+            let kind = current.k();
             match self.record {
                 Record::Calls => match kind {
                     "call" | "attribute" => {
@@ -498,7 +498,7 @@ impl<'a, 's> Walk<'a, 's> {
                 }
             }
             let skip = if matches!(kind, "function_definition" | "class_definition") {
-                current.child_by_field_name("type_parameters")
+                current.field("type_parameters")
             } else {
                 None
             };
@@ -528,9 +528,9 @@ impl<'a, 's> Walk<'a, 's> {
     }
 
     fn live_statement(&mut self, statement: TsNode<'_>) {
-        match statement.kind() {
+        match statement.k() {
             "decorated_definition" => {
-                if let Some(definition) = statement.child_by_field_name("definition") {
+                if let Some(definition) = statement.field("definition") {
                     self.live_statement(definition);
                 }
             }
@@ -540,8 +540,8 @@ impl<'a, 's> Walk<'a, 's> {
                     statement.children_by_field_name("alternative", &mut cursor).collect()
                 };
                 self.live_if(
-                    statement.child_by_field_name("condition"),
-                    statement.child_by_field_name("consequence"),
+                    statement.field("condition"),
+                    statement.field("consequence"),
                     &alternatives,
                 );
             }
@@ -551,33 +551,33 @@ impl<'a, 's> Walk<'a, 's> {
             }
             "class_definition" => self.scope(statement, None),
             "for_statement" | "while_statement" => {
-                self.statements(statement.child_by_field_name("body"), false);
-                if let Some(alternative) = statement.child_by_field_name("alternative") {
-                    self.statements(alternative.child_by_field_name("body"), false);
+                self.statements(statement.field("body"), false);
+                if let Some(alternative) = statement.field("alternative") {
+                    self.statements(alternative.field("body"), false);
                 }
             }
-            "with_statement" => self.statements(statement.child_by_field_name("body"), false),
+            "with_statement" => self.statements(statement.field("body"), false),
             "try_statement" => {
                 for part in named_children(statement) {
-                    match part.kind() {
+                    match part.k() {
                         "block" => self.statements(Some(part), false),
                         "except_clause" | "except_group_clause" | "finally_clause" => {
                             let block =
-                                named_children(part).into_iter().find(|c| c.kind() == "block");
+                                named_children(part).into_iter().find(|c| c.k() == "block");
                             self.statements(block, false);
                         }
                         "else_clause" => {
-                            self.statements(part.child_by_field_name("body"), false);
+                            self.statements(part.field("body"), false);
                         }
                         _ => {}
                     }
                 }
             }
             "match_statement" => {
-                if let Some(body) = statement.child_by_field_name("body") {
+                if let Some(body) = statement.field("body") {
                     for case in named_children(body) {
-                        if case.kind() == "case_clause" {
-                            self.statements(case.child_by_field_name("consequence"), false);
+                        if case.k() == "case_clause" {
+                            self.statements(case.field("consequence"), false);
                         }
                     }
                 }
@@ -605,21 +605,21 @@ impl<'a, 's> Walk<'a, 's> {
             self.dead = outer;
             return;
         }
-        if first.kind() == "elif_clause" {
+        if first.k() == "elif_clause" {
             self.live_if(
-                first.child_by_field_name("condition"),
-                first.child_by_field_name("consequence"),
+                first.field("condition"),
+                first.field("consequence"),
                 others,
             );
         } else {
-            self.statements(first.child_by_field_name("body"), false);
+            self.statements(first.field("body"), false);
         }
     }
 
     /// A live `def` or `class`: its body sees the outer aliases minus the
     /// names the scope binds.
     fn scope(&mut self, node: TsNode<'_>, parameters: Option<Vec<String>>) {
-        let body = node.child_by_field_name("body");
+        let body = node.field("body");
         let outer_names = self.names.clone();
         let outer_modules = self.modules.clone();
         let asked: Vec<String> = outer_names.iter().chain(&outer_modules).cloned().collect();
@@ -640,9 +640,9 @@ impl<'a, 's> Walk<'a, 's> {
 fn type_checking_aliases(source: &Source<'_>, root: TsNode<'_>) -> (Vec<String>, Vec<String>) {
     let statements = named_children(root);
     let from_typing = |statement: TsNode<'_>| -> bool {
-        let Some(module) = statement.child_by_field_name("module_name") else { return false };
-        let dotted = if module.kind() == "relative_import" {
-            match named_children(module).into_iter().find(|c| c.kind() == "dotted_name") {
+        let Some(module) = statement.field("module_name") else { return false };
+        let dotted = if module.k() == "relative_import" {
+            match named_children(module).into_iter().find(|c| c.k() == "dotted_name") {
                 Some(name) => source.dotted(name),
                 None => return false,
             }
@@ -656,12 +656,12 @@ fn type_checking_aliases(source: &Source<'_>, root: TsNode<'_>) -> (Vec<String>,
         statement
             .children_by_field_name("name", &mut cursor)
             .map(|name| {
-                if name.kind() == "aliased_import" {
+                if name.k() == "aliased_import" {
                     let dotted = name
-                        .child_by_field_name("name")
+                        .field("name")
                         .map(|n| source.dotted(n))
                         .unwrap_or_default();
-                    let alias = name.child_by_field_name("alias").map(|a| source.text(a).into());
+                    let alias = name.field("alias").map(|a| source.text(a).into());
                     (dotted, alias)
                 } else {
                     (source.dotted(name), None)
@@ -669,7 +669,7 @@ fn type_checking_aliases(source: &Source<'_>, root: TsNode<'_>) -> (Vec<String>,
             })
             .collect()
     };
-    let has_typing_import = statements.iter().any(|statement| match statement.kind() {
+    let has_typing_import = statements.iter().any(|statement| match statement.k() {
         "import_statement" => import_names(*statement).iter().any(|(name, _)| name == "typing"),
         "import_from_statement" => {
             from_typing(*statement)
@@ -685,7 +685,7 @@ fn type_checking_aliases(source: &Source<'_>, root: TsNode<'_>) -> (Vec<String>,
     let mut shadowed: HashSet<String> = HashSet::new();
     let mut others = Vec::new();
     for statement in &statements {
-        match statement.kind() {
+        match statement.k() {
             "import_statement" => {
                 for (name, alias) in import_names(*statement) {
                     if name == "typing" {
@@ -755,17 +755,17 @@ fn function_scopes(source: &Source<'_>, root: TsNode<'_>) -> Option<Vec<Scope>> 
     let mut scopes = Vec::new();
     let mut stack: Vec<(TsNode<'_>, bool)> = vec![(root, false)];
     while let Some((node, in_function)) = stack.pop() {
-        let kind = node.kind();
+        let kind = node.k();
         match kind {
             "print_statement" | "exec_statement" => return None,
             "raise_statement" => {
-                if named_children(node).iter().any(|c| c.kind() == "expression_list") {
+                if named_children(node).iter().any(|c| c.k() == "expression_list") {
                     return None;
                 }
                 continue;
             }
             "except_clause" | "except_group_clause" => {
-                if children(node).iter().any(|c| c.kind() == ",") {
+                if children(node).iter().any(|c| c.k() == ",") {
                     return None;
                 }
             }
@@ -773,14 +773,14 @@ fn function_scopes(source: &Source<'_>, root: TsNode<'_>) -> Option<Vec<Scope>> 
         }
         let is_function = kind == "function_definition";
         if is_function {
-            if let Some(parameters) = node.child_by_field_name("parameters") {
-                if named_children(parameters).iter().any(|c| c.kind() == "tuple_pattern") {
+            if let Some(parameters) = node.field("parameters") {
+                if named_children(parameters).iter().any(|c| c.k() == "tuple_pattern") {
                     return None;
                 }
             }
             let parameters = parameter_names(source, node);
             let locals = in_function.then(|| {
-                let mut names = body_bindings(source, node.child_by_field_name("body"));
+                let mut names = body_bindings(source, node.field("body"));
                 names.extend(parameters.iter().cloned());
                 names
             });
@@ -789,7 +789,7 @@ fn function_scopes(source: &Source<'_>, root: TsNode<'_>) -> Option<Vec<Scope>> 
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             if matches!(
-                child.kind(),
+                child.k(),
                 "block"
                     | "decorated_definition"
                     | "function_definition"
@@ -830,7 +830,7 @@ pub fn python_static_passes<'py>(
     let node = root.get();
     let tree = &node.tree;
     let source = Source { bytes: tree.source.bind(py).as_bytes() };
-    let ts_root = unsafe { TsNode::from_raw(node.raw.0) };
+    let ts_root = node.tree.arena().node(node.raw.0);
     if needs_legacy(&source, ts_root) {
         return Ok(None);
     }

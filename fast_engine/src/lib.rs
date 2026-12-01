@@ -9,7 +9,7 @@
 //! the `TSLanguage` pointer, so both engines parse with identical grammars.
 
 use std::ffi::CStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
@@ -36,6 +36,8 @@ mod leiden;
 mod entry_points;
 mod py_extract;
 mod py_static;
+mod nodefast;
+mod arena;
 mod rows;
 mod store_batch;
 
@@ -50,6 +52,14 @@ struct TreeData {
     tree: tree_sitter::Tree,
     source: Py<PyBytes>,
     kinds: Arc<Kinds>,
+    arena: OnceLock<arena::Arena>,
+}
+
+impl TreeData {
+    /// The tree flattened for the Python-file walks, built on first use.
+    fn arena(&self) -> &arena::Arena {
+        self.arena.get_or_init(|| arena::Arena::build(&self.tree))
+    }
 }
 
 /// A `TSNode` is plain data pointing into its tree; the `Arc<TreeData>` held
@@ -99,6 +109,7 @@ impl Parser {
                 tree,
                 source: source.unbind(),
                 kinds: Arc::clone(&self.kinds),
+                arena: OnceLock::new(),
             }),
         })
     }
