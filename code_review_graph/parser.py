@@ -4324,6 +4324,10 @@ class CodeParser:
         # files never existed on disk. See ``forget.forget_files``.
         self._excluded_files: set[str] = set()
         self._export_symbol_cache: dict[str, Optional[str]] = {}
+        self._js_export_facts_cache: dict[
+            str, tuple[str, set[str], list[tuple[list[tuple[str, str]], Optional[str], bool]]]
+        ] = {}
+        self._test_path_cache: dict[str, bool] = {}
         self._tsconfig_resolver = TsconfigResolver()
         self._workspace_resolver = WorkspaceResolver(
             repo_root=self._repo_root, file_exists=self._file_exists_exact,
@@ -4550,6 +4554,8 @@ class CodeParser:
         self._ruby_load_roots_cache.clear()
         self._python_reexport_cache.clear()
         self._export_symbol_cache.clear()
+        self._js_export_facts_cache.clear()
+        self._test_path_cache.clear()
         self._dart_pubspec_cache.clear()
         self._rust_project_cache.clear()
         self._tsconfig_resolver = TsconfigResolver()
@@ -4693,6 +4699,17 @@ class CodeParser:
         directory conventions from the path relative to the root, and an
         absolute path with no root silently loses them.
         """
+        # A path outside Python packages is judged from its text alone, and
+        # the call parser asks once per call site; remember those answers.
+        # A ``.py`` path may read package markers off disk, so it is not kept.
+        key = path if isinstance(path, str) else None
+        if key is not None and not key.endswith(".py"):
+            cached = self._test_path_cache.get(key)
+            if cached is None:
+                if len(self._test_path_cache) >= self._MODULE_CACHE_MAX:
+                    self._test_path_cache.clear()
+                cached = self._test_path_cache[key] = is_test_file(key, self._repo_root)
+            return cached
         return is_test_file(path, self._repo_root)
 
     def parse_file(self, path: Path) -> tuple[list[NodeInfo], list[EdgeInfo]]:
@@ -23568,76 +23585,35 @@ class CodeParser:
             return None
         seen.add(key)
 
-        path = Path(module_file)
-        language = self.detect_language(path)
-        if language not in ("javascript", "typescript", "tsx", "vue"):
+        facts = self._js_export_facts(module_file)
+        if facts is None:
             return None
-
-        try:
-            source = path.read_bytes()
-        except (OSError, PermissionError):
-            return None
-
-        parser = self._get_parser(language)
-        if not parser:
-            return None
-
-        tree = parser.parse(source)
+        language, defined_names, exports = facts
 
         # Direct local definition/export in the module file.
-        import_map, defined_names = self._collect_file_scope(
-            tree.root_node, language, source, module_file,
-        )
         if symbol_name in defined_names:
             result = self._qualify(symbol_name, module_file, None)
             self._export_symbol_cache[cache_key] = result
             return result
 
-        for child in tree.root_node.children:
-            if child.type != "export_statement":
-                continue
-
-            export_clause = None
-            target_module = None
-            has_star_export = False
-
-            for sub in child.children:
-                if sub.type == "export_clause":
-                    export_clause = sub
-                elif sub.type == "string":
-                    target_module = sub.text.decode("utf-8", errors="replace").strip("'\"")
-                elif sub.type == "*":
-                    has_star_export = True
-
+        for specifiers, target_module, has_star_export in exports:
             # Re-exported names: export { Foo as Bar } from './x'
-            if export_clause is not None:
-                for spec in export_clause.children:
-                    if spec.type != "export_specifier":
-                        continue
-                    names = [
-                        part.text.decode("utf-8", errors="replace")
-                        for part in spec.children
-                        if part.type in ("identifier", "property_identifier")
-                    ]
-                    if not names:
-                        continue
-                    exported_name = names[-1]
-                    original_name = names[0]
-                    if exported_name != symbol_name:
-                        continue
-                    if target_module:
-                        resolved_module = self._resolve_module_to_file(
-                            target_module, module_file, language,
-                        )
-                        if resolved_module:
-                            result = self._resolve_exported_symbol(
-                                resolved_module, original_name, seen,
-                            ) or self._qualify(original_name, resolved_module, None)
-                            self._export_symbol_cache[cache_key] = result
-                            return result
-                    result = self._qualify(original_name, module_file, None)
-                    self._export_symbol_cache[cache_key] = result
-                    return result
+            for exported_name, original_name in specifiers:
+                if exported_name != symbol_name:
+                    continue
+                if target_module:
+                    resolved_module = self._resolve_module_to_file(
+                        target_module, module_file, language,
+                    )
+                    if resolved_module:
+                        result = self._resolve_exported_symbol(
+                            resolved_module, original_name, seen,
+                        ) or self._qualify(original_name, resolved_module, None)
+                        self._export_symbol_cache[cache_key] = result
+                        return result
+                result = self._qualify(original_name, module_file, None)
+                self._export_symbol_cache[cache_key] = result
+                return result
 
             # Star re-export: export * from './x'
             if has_star_export and target_module:
@@ -23654,6 +23630,70 @@ class CodeParser:
 
         self._export_symbol_cache[cache_key] = None
         return None
+
+    def _js_export_facts(
+        self, module_file: str,
+    ) -> Optional[tuple[str, set[str], list[tuple[list[tuple[str, str]], Optional[str], bool]]]]:
+        """A JS/TS module's top-level names and export statements, read once.
+
+        :meth:`_resolve_exported_symbol` is asked about many names of the same
+        module; parsing the file again for each name was most of its cost.
+        Returns ``(language, defined_names, exports)`` where each export is
+        ``(specifiers, target_module, has_star)`` in source order and each
+        specifier is ``(exported_name, original_name)``; None when the module
+        is not JS/TS or cannot be read (not remembered, as before).
+        """
+        cached = self._js_export_facts_cache.get(module_file)
+        if cached is not None:
+            return cached
+        path = Path(module_file)
+        language = self.detect_language(path)
+        if language not in ("javascript", "typescript", "tsx", "vue"):
+            return None
+        try:
+            source = path.read_bytes()
+        except (OSError, PermissionError):
+            return None
+        parser = self._get_parser(language)
+        if not parser:
+            return None
+        tree = parser.parse(source)
+        _, defined_names = self._collect_file_scope(
+            tree.root_node, language, source, module_file,
+        )
+        exports: list[tuple[list[tuple[str, str]], Optional[str], bool]] = []
+        for child in tree.root_node.children:
+            if child.type != "export_statement":
+                continue
+            export_clause = None
+            target_module = None
+            has_star_export = False
+            for sub in child.children:
+                if sub.type == "export_clause":
+                    export_clause = sub
+                elif sub.type == "string":
+                    target_module = sub.text.decode("utf-8", errors="replace").strip("'\"")
+                elif sub.type == "*":
+                    has_star_export = True
+            specifiers: list[tuple[str, str]] = []
+            if export_clause is not None:
+                for spec in export_clause.children:
+                    if spec.type != "export_specifier":
+                        continue
+                    names = [
+                        part.text.decode("utf-8", errors="replace")
+                        for part in spec.children
+                        if part.type in ("identifier", "property_identifier")
+                    ]
+                    if names:
+                        specifiers.append((names[-1], names[0]))
+            if specifiers or has_star_export:
+                exports.append((specifiers, target_module, has_star_export))
+        facts = (language, defined_names, exports)
+        if len(self._js_export_facts_cache) >= self._MODULE_CACHE_MAX:
+            self._js_export_facts_cache.clear()
+        self._js_export_facts_cache[module_file] = facts
+        return facts
 
     def _qualify(self, name: str, file_path: str, enclosing_class: Optional[str]) -> str:
         """Create a qualified name: file_path::ClassName.name or file_path::name.
