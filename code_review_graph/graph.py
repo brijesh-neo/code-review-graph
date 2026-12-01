@@ -1116,6 +1116,8 @@ def discard_corrupt_database(db_path: str | Path) -> bool:
 
 # Page cache for builds and updates, in KiB (see GraphStore.build_cache).
 BUILD_CACHE_KIB = 100 * 1024
+# Memory-mapped I/O for builds and updates, in bytes (see GraphStore.build_cache).
+BUILD_MMAP_BYTES = 1024 * 1024 * 1024
 
 
 class GraphStore:
@@ -1354,16 +1356,23 @@ class GraphStore:
         """Give a build or update a 100 MB page cache, then put the old size back.
 
         Each edge insert also updates indexes keyed on the target name, so on a
-        large graph the default 2 MB cache misses on nearly every row. The store
-        can stay open afterwards (watch mode, the MCP server), so the pages are
-        released when the build ends.
+        large graph the default 2 MB cache misses on nearly every row. The
+        resolver and post-build passes scan whole tables, so the database is
+        also memory-mapped (up to 1 GB) and those scans read pages in place
+        instead of copying each one. The store can stay open afterwards (watch
+        mode, the MCP server), so the pages and the mapping are released when
+        the build ends.
         """
         previous = int(self._conn.execute("PRAGMA cache_size").fetchone()[0])
+        row = self._conn.execute("PRAGMA mmap_size").fetchone()
+        previous_mmap = int(row[0]) if row is not None else 0
         self._conn.execute(f"PRAGMA cache_size=-{BUILD_CACHE_KIB}")
+        self._conn.execute(f"PRAGMA mmap_size={max(previous_mmap, BUILD_MMAP_BYTES)}")
         try:
             yield
         finally:
             self._conn.execute(f"PRAGMA cache_size={previous}")
+            self._conn.execute(f"PRAGMA mmap_size={previous_mmap}")
             self._conn.execute("PRAGMA shrink_memory")
 
     def shrink_memory(self, clear_nx_cache: bool = True) -> None:
