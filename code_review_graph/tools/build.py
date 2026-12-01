@@ -254,7 +254,16 @@ def _files_flows_reach(
     return [path for path in changed_files if path not in unreached]
 
 
-def _run_postprocess(
+def _run_postprocess(store: Any, *args: Any, **kwargs: Any) -> list[str]:
+    """:func:`_run_postprocess_steps` with the store's build-time page cache.
+
+    The post-build passes scan whole tables, as the build before them does.
+    """
+    with store.build_cache():
+        return _run_postprocess_steps(store, *args, **kwargs)
+
+
+def _run_postprocess_steps(
     store: Any,
     build_result: dict[str, Any],
     postprocess: str,
