@@ -2911,8 +2911,8 @@ def _resolved_dir(directory: str) -> str:
 def _resolved_path(path: str | Path) -> Path:
     """``Path(path).resolve()`` with one ``lstat`` where that suffices.
 
-    An absolute path whose last component exists and is not a symlink
-    resolves to its resolved parent (cached like every ``_resolved_dir``
+    An absolute path whose last component is missing, or exists and is not a
+    symlink, resolves to its resolved parent (cached like every ``_resolved_dir``
     lookup) plus its name. Anything else, and Windows, where ``resolve`` also
     fixes the spelling, takes the full ``resolve``.
     """
@@ -2920,6 +2920,14 @@ def _resolved_path(path: str | Path) -> Path:
     if os.name != "nt" and path.is_absolute():
         try:
             file_stat = os.lstat(path)
+        except FileNotFoundError:
+            # Non-strict ``resolve`` keeps a missing last component as it is,
+            # after its resolved parent (missing or not).
+            if path.name not in ("", ".", ".."):
+                parent = _resolved_dir(str(path.parent))
+                if parent:
+                    return Path(parent) / path.name
+            return path.resolve()
         except OSError:
             return path.resolve()
         if not S_ISLNK(file_stat.st_mode):
@@ -21613,6 +21621,25 @@ class CodeParser:
         self, module: str, file_path: str,
     ) -> Optional[str]:
         """Resolve a Python module without traversing above the repository."""
+        # The answer depends only on the caller's resolved directory; cached
+        # beside the module lookups so the same clears drop it.
+        try:
+            caller_dir = _resolved_path(file_path).parent
+        except (OSError, ValueError):
+            return self._find_python_module_in_repo(module, file_path)
+        cache_key = f"python-in-repo:{caller_dir}:{module}"
+        if cache_key in self._module_file_cache:
+            return self._module_file_cache[cache_key]
+        found = self._find_python_module_in_repo(module, file_path)
+        if len(self._module_file_cache) >= self._MODULE_CACHE_MAX:
+            self._module_file_cache.clear()
+        self._module_file_cache[cache_key] = found
+        return found
+
+    def _find_python_module_in_repo(
+        self, module: str, file_path: str,
+    ) -> Optional[str]:
+        """:meth:`_resolve_python_module_in_repo` without its cache."""
         search_roots, boundary, relative = self._python_module_search(
             module, file_path,
         )
@@ -21620,6 +21647,10 @@ class CodeParser:
         for root in search_roots:
             base = root / relative
             for candidate in self._python_module_candidates(base, has_tail):
+                if candidate.name not in self._dir_entry_names(candidate.parent):
+                    # Not on disk under this exact name, so not a file the
+                    # case-exact probe of its resolved path would accept.
+                    continue
                 try:
                     resolved = _resolved_path(candidate)
                 except (OSError, ValueError):

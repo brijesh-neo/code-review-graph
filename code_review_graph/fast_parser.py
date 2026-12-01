@@ -479,8 +479,13 @@ def rows_blob(blob: bytes) -> RowsBlob:
     return RowsBlob(blob, path, node_count, edge_count)
 
 
-def rows_to_infos(blob: bytes) -> tuple[str, str, list, list]:
-    """Decode a ``rows`` blob back into ``NodeInfo`` and ``EdgeInfo`` lists."""
+def rows_to_infos(
+    blob: bytes, edge_kinds: frozenset[str] | None = None,
+) -> tuple[str, str, list, list]:
+    """Decode a ``rows`` blob back into ``NodeInfo`` and ``EdgeInfo`` lists.
+
+    With *edge_kinds*, only edges of those kinds are decoded.
+    """
     import json
 
     import crg_fast
@@ -506,5 +511,6 @@ def rows_to_infos(blob: bytes) -> tuple[str, str, list, list]:
             line=line, extra=json.loads(extra),
         )
         for kind, source, target, file_path, line, extra in edge_rows
+        if edge_kinds is None or kind in edge_kinds
     ]
     return path, file_hash, nodes, edges

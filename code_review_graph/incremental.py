@@ -3180,8 +3180,11 @@ def _parse_single_file(
 
             if blobs:
                 rows = rows_blob(blob)
-            if summary_dir is not None or rows is None:
+            if rows is None:
                 _, _, nodes, edges = rows_to_infos(blob)
+            elif summary_dir is not None:
+                # The build summary reads only the importer-visible edges.
+                _, _, nodes, edges = rows_to_infos(blob, _IMPORTER_VISIBLE_EDGE_KINDS)
         else:
             nodes, edges = parser.parse_bytes(abs_path, raw)
         if summary_dir is not None:
