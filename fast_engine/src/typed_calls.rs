@@ -37,6 +37,37 @@ fn starts_upper(text: &str) -> bool {
 }
 
 impl<'py, 'a> Walk<'py, 'a> {
+    fn js_typed_parameters(
+        &self,
+        function: TsNode<'a>,
+        node: TsNode<'a>,
+        depth: usize,
+        kinds: &Kinds,
+        out: &Bound<'py, PyDict>,
+    ) -> PyResult<()> {
+        if depth > self.max_depth {
+            return Ok(());
+        }
+        let kind = node.k();
+        if node != function && kinds.function_types.contains(kind) {
+            return Ok(());
+        }
+        if kind == "required_parameter" || kind == "optional_parameter" {
+            let found = self
+                .call(intern!(self.py, "typed_bindings"), (self.wrap(node)?,))?
+                .cast_into::<PyDict>()?;
+            out.update(found.as_mapping())?;
+            return Ok(());
+        }
+        if matches!(kind, "block" | "statement_block" | "function_body") {
+            return Ok(());
+        }
+        for child in Self::children(node) {
+            self.js_typed_parameters(function, child, depth + 1, kinds, out)?;
+        }
+        Ok(())
+    }
+
     fn typed_walk(
         &self,
         node: TsNode<'a>,
@@ -72,10 +103,9 @@ impl<'py, 'a> Walk<'py, 'a> {
                     scoped.set_item(name, type_name)?;
                 }
             } else {
-                let typed = self
-                    .call(intern!(py, "typed_parameters"), (self.wrap(node)?,))?
-                    .cast_into::<PyDict>()?;
-                scoped.update(typed.as_mapping())?;
+                // ``_collect_function_typed_parameters`` for JavaScript and
+                // TypeScript: only parameter nodes call back.
+                self.js_typed_parameters(node, node, 0, kinds, &scoped)?;
             }
             for child in Self::children(node) {
                 self.typed_walk(child, &scoped, class_fields, depth + 1, kinds, lookups)?;
