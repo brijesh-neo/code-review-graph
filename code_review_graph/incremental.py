@@ -3191,11 +3191,33 @@ def _parse_single_file(
             _save_build_summary(
                 parser, abs_path, raw, fhash, Path(summary_dir), fingerprint, nodes, edges,
             )
+        if rows is None and blobs:
+            rows = _jsts_rows(parser, abs_path, raw, fhash, nodes, edges)
         if rows is not None:
             return (rel_path, rows, None, None, fhash)
         return (rel_path, nodes, edges, None, fhash)
     except Exception as e:
         return (rel_path, [], [], str(e), "")
+
+
+_JSTS_SUFFIXES = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"})
+
+
+def _jsts_rows(
+    parser: Any, abs_path: Path, raw: bytes, fhash: str, nodes: list, edges: list,
+) -> Any:
+    """A JS/TS file's parsed rows as a ``RowsBlob`` for the native store, or None.
+
+    The worker encodes the rows itself, so the main process neither unpickles
+    ``NodeInfo`` objects nor converts them before the native store reads them.
+    Only under ``CRG_FAST_ENGINE`` with a native JS/TS grammar; the blob holds
+    exactly the rows ``parse_bytes`` returned.
+    """
+    if abs_path.suffix not in _JSTS_SUFFIXES:
+        return None
+    from .fast_parser import jsts_rows_blob
+
+    return jsts_rows_blob(parser, abs_path, raw, fhash, nodes, edges)
 
 
 def _python_rows_blob(parser: Any, abs_path: Path, raw: bytes, fhash: str) -> bytes | None:
