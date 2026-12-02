@@ -1470,7 +1470,9 @@ struct InheritedWork {
 }
 
 enum Change {
-    Move { target_column: bool, endpoint: String, extra: String, id: i64 },
+    /// *settled*: the certainty columns the refresh will write once the
+    /// endpoint is moved, set in the same UPDATE (see [`settled_certainty`]).
+    Move { target_column: bool, endpoint: String, extra: String, id: i64, settled: Option<Settled> },
     Revert { target_column: bool, endpoint: String, extra: String, tier: String, score: f64, id: i64 },
 }
 
@@ -1597,6 +1599,7 @@ fn plan_inherited(db: *mut ffi::sqlite3, paths: &Paths, scope: Option<i64>) -> R
                     endpoint: target,
                     extra: pyjson::dumps_dict(&desired, false),
                     id: w.id,
+                    settled: None,
                 });
             }
         } else if w.extra.contains(INHERITED_ENDPOINT_KEY) {
@@ -1631,7 +1634,31 @@ fn write_changes(db: *mut ffi::sqlite3, paths: &Paths, changes: &[Change]) -> Re
     let mut statements: HashMap<&'static str, Stmt> = HashMap::default();
     for change in changes {
         match change {
-            Change::Move { target_column, endpoint, extra, id } => {
+            Change::Move { target_column, endpoint, extra, id, settled: Some(settled) } => {
+                let sql = if *target_column {
+                    "UPDATE edges SET target_qualified = ?, extra = ?, \
+                     confidence_tier = ?, confidence = ?, target_resolution = ? WHERE id = ?"
+                } else {
+                    "UPDATE edges SET source_qualified = ?, extra = ?, \
+                     confidence_tier = ?, confidence = ? WHERE id = ?"
+                };
+                if !statements.contains_key(sql) {
+                    statements.insert(sql, Stmt::prepare(db, sql)?);
+                }
+                let stmt = &statements[sql];
+                stmt.bind_text(1, &paths.strip(endpoint))?;
+                stmt.bind_text(2, &paths.strip(extra))?;
+                stmt.bind_text(3, settled.tier)?;
+                stmt.bind_f64(4, settled.score)?;
+                if *target_column {
+                    stmt.bind_text(5, UNRESOLVED_RESOLUTION)?;
+                    stmt.bind_i64(6, *id)?;
+                } else {
+                    stmt.bind_i64(5, *id)?;
+                }
+                stmt.run()?;
+            }
+            Change::Move { target_column, endpoint, extra, id, settled: None } => {
                 let sql = if *target_column {
                     "UPDATE edges SET target_qualified = ?, extra = ? WHERE id = ?"
                 } else {
@@ -1719,6 +1746,31 @@ impl NodeExists {
     }
 }
 
+/// The certainty columns `refresh_target_resolution` writes for an edge whose
+/// endpoint names no node (its tier, its confidence, and for a target
+/// `unresolved`).
+///
+/// Only the settle pass of a full refresh writes these: the refresh then
+/// reads every row and rewrites any column whose value differs from its
+/// answer, so these never decide what the graph holds. A right answer saves
+/// the row a second UPDATE.
+#[derive(Clone, Copy)]
+struct Settled {
+    tier: &'static str,
+    score: f64,
+}
+
+const UNRESOLVED_RESOLUTION: &str = "unresolved";
+
+fn settled_certainty(extra: &str) -> Settled {
+    // `_SCORE_AMBIGUOUS` and `_SCORE_UNRESOLVED` in graph.py.
+    if extra.contains("\"ambiguous_targets\"") {
+        Settled { tier: "AMBIGUOUS", score: 0.4 }
+    } else {
+        Settled { tier: "UNRESOLVED", score: 0.2 }
+    }
+}
+
 fn plan_unbound(db: *mut ffi::sqlite3, paths: &Paths, scope: Option<i64>) -> R<Vec<Change>> {
     let exists = NodeExists::new(db)?;
     let mut targets: Vec<Change> = Vec::new();
@@ -1736,7 +1788,15 @@ fn plan_unbound(db: *mut ffi::sqlite3, paths: &Paths, scope: Option<i64>) -> R<V
                 endpoint,
                 extra: pyjson::dumps_dict(extra, false),
                 id,
+                settled: None,
             });
+        };
+        // A plain name names no node, so the refresh's answer for the row is
+        // known here; a full refresh then finds it already written.
+        let push_unbound = |updates: &mut Vec<Change>, endpoint: String, extra: &Dict, id: i64| {
+            let extra = pyjson::dumps_dict(extra, false);
+            let settled = scope.is_none().then(|| settled_certainty(&extra));
+            updates.push(Change::Move { target_column, endpoint, extra, id, settled });
         };
         let unbound_sql = match scope {
             None => format!(
@@ -1768,7 +1828,7 @@ fn plan_unbound(db: *mut ffi::sqlite3, paths: &Paths, scope: Option<i64>) -> R<V
                 continue;
             }
             extra.set(CLAIMED_ENDPOINT_KEY, Value::Str(endpoint));
-            push(updates, plain, &extra, id);
+            push_unbound(updates, plain, &extra, id);
         }
         drop(rows);
         let claimed_sql = match scope {

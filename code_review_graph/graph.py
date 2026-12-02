@@ -1282,6 +1282,9 @@ class GraphStore:
         # While a bulk load runs over an empty graph under the native engine:
         # the ``crg_fast.FreshStore`` that stores whole batches in one job.
         self._bulk_fresh: Any = None
+        # Set while edges hold the target_resolution a fresh native load
+        # guessed, until refresh_target_resolution settles them.
+        self._resolution_guessed = False
         # While grouped_writes() runs: files stored in its open transaction,
         # else None.
         self._write_group: list[int] | None = None
@@ -2272,6 +2275,8 @@ class GraphStore:
             self._conn.execute(f'DROP INDEX IF EXISTS "{name}"')  # nosec B608
         self._conn.commit()
         self._bulk_fresh = fresh
+        if fresh is not None:
+            self._resolution_guessed = True
         self._bulk_edge_files = set()
         self._bulk_replaced = set() if old_max_id is not None else None
         self._bulk_replacing.clear()
@@ -3001,6 +3006,41 @@ class GraphStore:
         """Commit, then write ``sqlite_stat1``; see ``migrations.refresh_planner_stats``."""
         self.commit()
         refresh_planner_stats(self._conn)
+        if self._resolution_guessed:
+            self._unguess_resolution_stats()
+
+    def _unguess_resolution_stats(self) -> None:
+        """Write the planner statistics a graph without guessed resolutions gets.
+
+        A fresh native load writes each edge's likely ``target_resolution``
+        (see ``guessed_certainty`` in the native store), so the refresh
+        rewrites only the rows it got wrong. Until that refresh every other
+        store holds NULL there, so ``kind, target_resolution`` has exactly as
+        many distinct prefixes as ``kind``: that index's last statistic is
+        put back to its ``kind`` one, as ANALYZE would have written it.
+        """
+        try:
+            row = self._conn.execute(
+                "SELECT stat FROM sqlite_stat1 WHERE tbl = 'edges' "
+                "AND idx = 'idx_edges_kind_target_resolution'"
+            ).fetchone()
+            if row is None:
+                return
+            parts = str(row[0]).split(" ")
+            if len(parts) < 3 or not all(part.isdigit() for part in parts[:3]):
+                return
+            parts[2] = parts[1]
+            self._conn.execute(
+                "UPDATE sqlite_stat1 SET stat = ? WHERE tbl = 'edges' "
+                "AND idx = 'idx_edges_kind_target_resolution'",
+                (" ".join(parts),),
+            )
+            self._conn.commit()
+            # Load the rewritten row into the query planner.
+            self._conn.execute("ANALYZE sqlite_schema")
+        except sqlite3.OperationalError as exc:
+            self._conn.rollback()
+            logger.warning("Could not refresh query planner statistics: %s", exc)
 
     def rollback(self) -> None:
         """Rollback the current transaction."""
@@ -4142,6 +4182,7 @@ class GraphStore:
                 if changed < 0:
                     changed = self._certainty_refresh_sql()
                 self._conn.commit()
+                self._resolution_guessed = False
             except BaseException:
                 self._conn.rollback()
                 raise

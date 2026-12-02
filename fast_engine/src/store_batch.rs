@@ -65,8 +65,8 @@ const NODE_UPSERT_SQL: &str = "INSERT INTO nodes
                      updated_at=excluded.updated_at";
 const EDGE_INSERT_SQL: &str = "INSERT INTO edges
                (kind, source_qualified, target_qualified, file_path, line, extra,
-                confidence, confidence_tier, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                confidence, confidence_tier, updated_at, target_resolution)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 const RANGE_SQL: &str = "SELECT qualified_name FROM nodes \
     WHERE qualified_name >= ? AND qualified_name < ? ORDER BY qualified_name";
 const EXACT_SQL: &str = "SELECT 1 FROM nodes WHERE qualified_name = ?";
@@ -933,6 +933,43 @@ fn plan_edges(
     Ok((edges, foreign_edges))
 }
 
+/// A fresh load's guess at what `refresh_target_resolution` will write for
+/// *row*: (target_resolution, confidence_tier, confidence).
+///
+/// A fresh build's refresh reads every CALLS, REFERENCES and TESTED_BY row
+/// and writes each column whose value differs from its answer, so the guess
+/// never decides what the graph ends up holding; a right guess only saves
+/// that row's UPDATE. An endpoint holding `::` is taken to name a node.
+/// The tier is guessed only where the refresh's answer cannot depend on the
+/// stored tier: rows stored EXTRACTED, AMBIGUOUS or UNRESOLVED, which a bound
+/// edge without resolver keys turns into EXTRACTED alike.
+fn guessed_certainty(row: &EdgeRow) -> (Option<&'static str>, &str, f64) {
+    // `_SCORE_UNRESOLVED` and `_SCORE_AMBIGUOUS` in graph.py.
+    const SCORE_UNRESOLVED: f64 = 0.2;
+    const SCORE_AMBIGUOUS: f64 = 0.4;
+    let d = &row.draft;
+    let (resolution, unbound) = match d.kind.as_str() {
+        "CALLS" | "REFERENCES" => {
+            let bound = d.target.contains("::");
+            (Some(if bound { "direct" } else { "unresolved" }), !bound)
+        }
+        "TESTED_BY" => (None, !d.source.contains("::")),
+        _ => return (None, &row.tier, row.confidence),
+    };
+    let tier = &*row.tier;
+    if !matches!(tier, "EXTRACTED" | AMBIGUOUS_TIER | "UNRESOLVED") {
+        return (resolution, tier, row.confidence);
+    }
+    if !unbound {
+        return (resolution, "EXTRACTED", row.confidence);
+    }
+    if row.extra_text.contains("\"ambiguous_targets\"") {
+        (resolution, AMBIGUOUS_TIER, SCORE_AMBIGUOUS)
+    } else {
+        (resolution, "UNRESOLVED", SCORE_UNRESOLVED)
+    }
+}
+
 struct Writer<'p> {
     delete_nodes: Stmt,
     upsert: Stmt,
@@ -972,7 +1009,7 @@ impl Writer<'_> {
     }
 
     fn write(
-        &self, file: &FileRows, plan: &Plan, delete_nodes: bool, delete_edges: bool,
+        &self, file: &FileRows, plan: &Plan, delete_nodes: bool, delete_edges: bool, guess: bool,
     ) -> Result<(), String> {
         let mut bufs: Vec<String> = vec![String::new(); 19];
         let b = bufs.as_mut_slice();
@@ -1016,9 +1053,18 @@ impl Writer<'_> {
             self.text(b, s, 4, &d.file_path)?;
             s.bind_i64(5, d.line)?;
             self.text(b, s, 6, &row.extra_text)?;
-            s.bind_f64(7, row.confidence)?;
-            self.text(b, s, 8, &row.tier)?;
+            let (resolution, tier, confidence) = if guess {
+                guessed_certainty(row)
+            } else {
+                (None, &*row.tier, row.confidence)
+            };
+            s.bind_f64(7, confidence)?;
+            self.text(b, s, 8, tier)?;
             s.bind_f64(9, now)?;
+            match resolution {
+                Some(value) => self.text(b, s, 10, value)?,
+                None => s.bind_null(10)?,
+            }
             s.run()?;
         }
         Ok(())
@@ -1087,7 +1133,7 @@ impl FreshStore {
                         Err(Fail::Back) => break,
                         Err(error) => return Err(error),
                     };
-                    writer.write(&file, &plan, false, !state.bulk_active)?;
+                    writer.write(&file, &plan, false, !state.bulk_active, true)?;
                     if plan.foreign_edges {
                         state.bulk_active = false;
                     }
@@ -1122,7 +1168,7 @@ pub fn stage_store_file(blob: Vec<u8>, stem: String, codec: CodecFields, delete_
             let lookups = lookups_of(db, &paths)?;
             let plan = plan_file(&mut file, &stem, &old, &lookups)?;
             drop(lookups);
-            Writer::new(db, &paths)?.write(&file, &plan, true, delete_edges)?;
+            Writer::new(db, &paths)?.write(&file, &plan, true, delete_edges, false)?;
             Ok(i64::from(plan.foreign_edges))
         })
     }))
@@ -1145,7 +1191,7 @@ pub fn stage_store_edges(blob: Vec<u8>, codec: CodecFields, delete_edges: bool) 
                 plan_edges(std::mem::take(&mut file.edges), &file.path, &collisions, &lookups)?;
             drop(lookups);
             let plan = Plan { nodes: Vec::new(), edges, foreign_edges };
-            Writer::new(db, &paths)?.write(&file, &plan, false, delete_edges)?;
+            Writer::new(db, &paths)?.write(&file, &plan, false, delete_edges, false)?;
             Ok(i64::from(foreign_edges))
         })
     }))
