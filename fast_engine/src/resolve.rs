@@ -1531,43 +1531,18 @@ fn plan_inherited(db: *mut ffi::sqlite3, paths: &Paths, scope: Option<i64>) -> R
             let id = rows.int(0)?;
             let endpoint = rows.text(1)?;
             let extra = edge_dict(rows.text(2)?.as_deref())?;
-            let written = match extra.get(INHERITED_ENDPOINT_KEY) {
-                Some(Value::Str(managed)) => managed.clone(),
-                _ if RESOLVER_BOUND_KEYS.iter().any(|key| extra.contains(key))
-                    || extra.contains("ambiguous_targets")
-                    || extra.contains("unresolved_targets") =>
-                {
-                    continue;
-                }
-                _ => match extra.get(CLAIMED_ENDPOINT_KEY) {
-                    Some(Value::Str(claimed)) => claimed.clone(),
-                    _ => endpoint.clone().ok_or(Fail::Back)?,
-                },
-            };
-            if !is_path_qualified(&written)? {
-                continue;
-            }
-            let (file_part, symbol) = written.split_once("::").unwrap_or((&written, ""));
-            let Some((class_part, method)) = symbol.rsplit_once('.') else { continue };
-            if class_part.is_empty() || method.is_empty() {
-                continue;
-            }
-            let owner = format!("{file_part}::{class_part}");
-            let method = method.to_string();
-            work.push(InheritedWork {
-                target_column,
-                id,
-                endpoint,
-                extra,
-                written,
-                owner,
-                method,
-            });
+            work.extend(inherited_work(target_column, id, endpoint, extra)?);
         }
     }
     if work.is_empty() {
         return Ok(Vec::new());
     }
+    let with_parents = inherited_parents(db, paths)?;
+    finish_inherited(db, paths, work, &with_parents)
+}
+
+/// The owners an INHERITS edge leaves from, restored.
+fn inherited_parents(db: *mut ffi::sqlite3, paths: &Paths) -> R<HashSet<String>> {
     let mut with_parents: HashSet<String> = HashSet::default();
     let rows = Rows::new(db, "SELECT DISTINCT source_qualified FROM edges WHERE kind = 'INHERITS'", paths)?;
     while rows.step()? {
@@ -1575,7 +1550,54 @@ fn plan_inherited(db: *mut ffi::sqlite3, paths: &Paths, scope: Option<i64>) -> R
             with_parents.insert(source);
         }
     }
-    drop(rows);
+    Ok(with_parents)
+}
+
+/// The row `plan_inherited` reads, as work, or None when the row is skipped.
+fn inherited_work(
+    target_column: bool,
+    id: i64,
+    endpoint: Option<String>,
+    extra: Dict,
+) -> R<Option<InheritedWork>> {
+    let written = match extra.get(INHERITED_ENDPOINT_KEY) {
+        Some(Value::Str(managed)) => managed.clone(),
+        _ if RESOLVER_BOUND_KEYS.iter().any(|key| extra.contains(key))
+            || extra.contains("ambiguous_targets")
+            || extra.contains("unresolved_targets") =>
+        {
+            return Ok(None);
+        }
+        _ => match extra.get(CLAIMED_ENDPOINT_KEY) {
+            Some(Value::Str(claimed)) => claimed.clone(),
+            _ => endpoint.clone().ok_or(Fail::Back)?,
+        },
+    };
+    let Some(owner_method) = owner_and_method(&written)? else { return Ok(None) };
+    let (owner, method) = owner_method;
+    Ok(Some(InheritedWork { target_column, id, endpoint, extra, written, owner, method }))
+}
+
+/// The class and method a path-qualified `file::Class.method` names.
+fn owner_and_method(written: &str) -> R<Option<(String, String)>> {
+    if !is_path_qualified(written)? {
+        return Ok(None);
+    }
+    let (file_part, symbol) = written.split_once("::").unwrap_or((written, ""));
+    let Some((class_part, method)) = symbol.rsplit_once('.') else { return Ok(None) };
+    if class_part.is_empty() || method.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((format!("{file_part}::{class_part}"), method.to_string())))
+}
+
+/// The end of `plan_inherited`: the work kept, moved or reverted.
+fn finish_inherited(
+    db: *mut ffi::sqlite3,
+    paths: &Paths,
+    mut work: Vec<InheritedWork>,
+    with_parents: &HashSet<String>,
+) -> R<Vec<Change>> {
     work.retain(|w| with_parents.contains(&w.owner) || w.extra.contains(INHERITED_ENDPOINT_KEY));
     if work.is_empty() {
         return Ok(Vec::new());
@@ -1884,6 +1906,434 @@ pub fn stage_unbound_settle(codec: CodecFields, scope_floor: Option<i64>) -> PyR
             let changes = plan_unbound(db, &paths, scope_floor)?;
             write_changes(db, &paths, &changes)?;
             Ok(changes.len() as i64)
+        })
+    }))
+}
+
+// -- refresh_target_resolution, folded --------------------------------------------
+
+use crate::certainty::{self, Current, Decision, Folded, Kind, Number, Settings};
+
+/// One CALLS, REFERENCES or TESTED_BY row, every value as stored.
+#[derive(Clone)]
+struct Edge {
+    id: i64,
+    /// 0 CALLS, 1 REFERENCES, 2 TESTED_BY.
+    kind: u8,
+    source: Option<String>,
+    target: Option<String>,
+    extra: Option<String>,
+    tier: Option<String>,
+    resolution: Option<String>,
+    confidence: Number,
+}
+
+fn load_edges(db: *mut ffi::sqlite3) -> R<Vec<Edge>> {
+    let stmt = Stmt::prepare(
+        db,
+        "SELECT id, kind, source_qualified, target_qualified, extra, confidence_tier, \
+         target_resolution, confidence FROM edges \
+         WHERE kind IN ('CALLS', 'REFERENCES', 'TESTED_BY')",
+    )?;
+    let mut edges = Vec::new();
+    while certainty::step(&stmt, db)? {
+        let raw = stmt.raw;
+        let owned = |index: c_int| -> R<Option<String>> {
+            match unsafe { certainty::text_column(raw, index) } {
+                Ok(value) => Ok(value.map(str::to_owned)),
+                Err(()) => Err(Fail::Back),
+            }
+        };
+        let kind = match unsafe { certainty::text_column(raw, 1) } {
+            Ok(Some("CALLS")) => 0,
+            Ok(Some("REFERENCES")) => 1,
+            Ok(Some("TESTED_BY")) => 2,
+            _ => return Err(Fail::Back),
+        };
+        if unsafe { ffi::sqlite3_column_type(raw, 0) } != ffi::SQLITE_INTEGER {
+            return Err(Fail::Back);
+        }
+        edges.push(Edge {
+            id: unsafe { ffi::sqlite3_column_int64(raw, 0) },
+            kind,
+            source: owned(2)?,
+            target: owned(3)?,
+            extra: owned(4)?,
+            tier: owned(5)?,
+            resolution: owned(6)?,
+            confidence: certainty::number_column(raw, 7).map_err(|()| Fail::Back)?,
+        });
+    }
+    Ok(edges)
+}
+
+/// The edges as the passes so far left them: rows a pass rewrote live in
+/// *touched*, every other row is as loaded.
+struct Folding<'a> {
+    edges: &'a [Edge],
+    index: HashMap<i64, usize>,
+    touched: HashMap<usize, Edge>,
+}
+
+impl Folding<'_> {
+    fn edge(&self, pos: usize) -> &Edge {
+        self.touched.get(&pos).unwrap_or(&self.edges[pos])
+    }
+
+    /// What `write_changes` writes for *change*, done to the row in memory.
+    fn apply(&mut self, paths: &Paths, change: &Change) -> R<()> {
+        let (target_column, endpoint, extra, id) = match change {
+            Change::Move { target_column, endpoint, extra, id, .. }
+            | Change::Revert { target_column, endpoint, extra, id, .. } => {
+                (*target_column, endpoint, extra, *id)
+            }
+        };
+        let pos = *self.index.get(&id).ok_or(Fail::Back)?;
+        let edges = self.edges;
+        let edge = self.touched.entry(pos).or_insert_with(|| edges[pos].clone());
+        let endpoint = Some(paths.strip(endpoint).into_owned());
+        if target_column {
+            edge.target = endpoint;
+        } else {
+            edge.source = endpoint;
+        }
+        edge.extra = Some(paths.strip(extra).into_owned());
+        let (tier, score) = match change {
+            Change::Move { settled: None, .. } => return Ok(()),
+            Change::Move { settled: Some(settled), .. } => {
+                if target_column {
+                    edge.resolution = Some(UNRESOLVED_RESOLUTION.to_string());
+                }
+                (settled.tier.to_string(), settled.score)
+            }
+            Change::Revert { tier, score, .. } => (paths.strip(tier).into_owned(), *score),
+        };
+        // SQLite stores a bound NaN as NULL.
+        if score.is_nan() {
+            return Err(Fail::Back);
+        }
+        edge.tier = Some(tier);
+        edge.confidence = Number::Real(score);
+        Ok(())
+    }
+}
+
+/// `plan_unbound` (full refresh) over the rows in memory: the same rows,
+/// the same changes, unbound ones before claimed ones for each kind.
+/// Whether *text* holds `endpoint"` in any ASCII case: every needle the
+/// claimed and inherited LIKEs match ends that way.
+fn has_endpoint_key(text: &str) -> bool {
+    const KEY: &[u8] = b"endpoint\"";
+    text.as_bytes().windows(KEY.len()).any(|w| w.eq_ignore_ascii_case(KEY))
+}
+
+/// `plan_inherited(db, paths, None)` over the loaded rows instead of a scan.
+fn plan_inherited_folded(
+    db: *mut ffi::sqlite3,
+    edges: &[Edge],
+    names: &std::collections::HashSet<Vec<u8>>,
+    paths: &Paths,
+    claimed_needle: &[u8],
+    inherited_needle: &[u8],
+) -> R<Vec<Change>> {
+    let with_parents = inherited_parents(db, paths)?;
+    let mut work: Vec<InheritedWork> = Vec::new();
+    let mut folded = Folded::default();
+    for (kind, target_column) in [(0u8, true), (2u8, false)] {
+        for edge in edges.iter().filter(|edge| edge.kind == kind) {
+            let column = if target_column { &edge.target } else { &edge.source };
+            let liked = edge.extra.as_deref().is_some_and(|extra| {
+                has_endpoint_key(extra) && {
+                    folded.load(extra);
+                    folded.contains(claimed_needle) || folded.contains(inherited_needle)
+                }
+            });
+            if !liked {
+                let unbound = column
+                    .as_deref()
+                    .is_some_and(|stored| stored.contains("::") && !names.contains(stored.as_bytes()));
+                if !unbound {
+                    continue;
+                }
+                // Without either key the work's endpoint is the column, and
+                // it is kept only when its owner has parents.
+                if !edge.extra.as_deref().is_some_and(|extra| extra.contains('\\')) {
+                    let endpoint = paths.restore(column.as_deref().unwrap_or_default());
+                    match owner_and_method(&endpoint)? {
+                        Some((owner, _)) if with_parents.contains(&owner) => {}
+                        _ => continue,
+                    }
+                }
+            }
+            let endpoint = column.as_deref().map(|stored| paths.restore(stored).into_owned());
+            let restored = edge.extra.as_deref().map(|extra| paths.restore(extra));
+            let extra = edge_dict(restored.as_deref())?;
+            work.extend(inherited_work(target_column, edge.id, endpoint, extra)?);
+        }
+    }
+    if work.is_empty() {
+        return Ok(Vec::new());
+    }
+    finish_inherited(db, paths, work, &with_parents)
+}
+
+fn plan_unbound_folded(
+    folding: &Folding,
+    names: &std::collections::HashSet<Vec<u8>>,
+    paths: &Paths,
+    claimed_needle: &[u8],
+) -> R<Vec<Change>> {
+    let exists = |name: Option<&str>| -> bool {
+        name.is_some_and(|name| names.contains(paths.strip(name).as_bytes()))
+    };
+    let mut folded = Folded::default();
+    // One pass over the rows; per kind the unbound changes come before the
+    // claimed ones, and targets before sources, as the per-kind scans gave.
+    let mut unbound_by_kind: [Vec<Change>; 3] = Default::default();
+    let mut claimed_by_kind: [Vec<Change>; 3] = Default::default();
+    for pos in 0..folding.edges.len() {
+        let edge = folding.edge(pos);
+        let k = usize::from(edge.kind);
+        let (target_column, managed_key) = match edge.kind {
+            0 | 1 => (true, "bare_call_target"),
+            _ => (false, "bare_tested_by_source"),
+        };
+        let column = if target_column { &edge.target } else { &edge.source };
+        if let Some(stored) = column.as_deref() {
+            if stored.contains("::") && !names.contains(stored.as_bytes()) {
+                let endpoint = paths.restore(stored).into_owned();
+                if is_path_qualified(&endpoint)? {
+                    let restored = edge.extra.as_deref().map(|extra| paths.restore(extra));
+                    let mut extra = edge_dict(restored.as_deref())?;
+                    if let Some(managed) = extra.get_str(managed_key).filter(|m| !m.is_empty()) {
+                        unbound_by_kind[k].push(Change::Move {
+                            target_column,
+                            endpoint: managed.to_string(),
+                            extra: pyjson::dumps_dict(&extra, false),
+                            id: edge.id,
+                            settled: None,
+                        });
+                    } else {
+                        let plain = plain_symbol_name(&endpoint).to_string();
+                        if !plain.is_empty() {
+                            extra.set(CLAIMED_ENDPOINT_KEY, Value::Str(endpoint));
+                            let extra = pyjson::dumps_dict(&extra, false);
+                            let settled = Some(settled_certainty(&extra));
+                            unbound_by_kind[k].push(Change::Move {
+                                target_column,
+                                endpoint: plain,
+                                extra,
+                                id: edge.id,
+                                settled,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let Some(stored_extra) = edge.extra.as_deref() else { continue };
+        if !has_endpoint_key(stored_extra) {
+            continue;
+        }
+        folded.load(stored_extra);
+        if !folded.contains(claimed_needle) {
+            continue;
+        }
+        let mut extra = edge_dict(Some(&paths.restore(stored_extra)))?;
+        let Some(claimed) = extra.get_str(CLAIMED_ENDPOINT_KEY).map(str::to_string) else {
+            continue;
+        };
+        let endpoint = column.as_deref().map(|stored| paths.restore(stored).into_owned());
+        let bound = if exists(Some(&claimed)) {
+            claimed
+        } else if exists(endpoint.as_deref()) {
+            endpoint.unwrap_or_default()
+        } else {
+            continue;
+        };
+        extra.pop(CLAIMED_ENDPOINT_KEY);
+        claimed_by_kind[k].push(Change::Move {
+            target_column,
+            endpoint: bound,
+            extra: pyjson::dumps_dict(&extra, false),
+            id: edge.id,
+            settled: None,
+        });
+        }
+    let mut changes = Vec::new();
+    for k in 0..3 {
+        changes.append(&mut unbound_by_kind[k]);
+        changes.append(&mut claimed_by_kind[k]);
+    }
+    Ok(changes)
+}
+
+/// The columns one row needs written, None for a column left as it is.
+#[derive(Default)]
+struct RowWrite {
+    source: Option<Option<String>>,
+    target: Option<Option<String>>,
+    extra: Option<Option<String>>,
+    tier: Option<Option<String>>,
+    resolution: Option<Option<String>>,
+    confidence: Option<Number>,
+}
+
+fn differs<T: PartialEq + Clone>(now: &T, was: &T) -> Option<T> {
+    (now != was).then(|| now.clone())
+}
+
+fn write_rows(db: *mut ffi::sqlite3, rows: &[(i64, RowWrite)]) -> R<()> {
+    const COLUMNS: [&str; 6] = [
+        "source_qualified",
+        "target_qualified",
+        "extra",
+        "confidence_tier",
+        "target_resolution",
+        "confidence",
+    ];
+    let mut statements: HashMap<u8, Stmt> = HashMap::default();
+    for (id, row) in rows {
+        let texts = [&row.source, &row.target, &row.extra, &row.tier, &row.resolution];
+        let mut mask: u8 = 0;
+        for (bit, text) in texts.iter().enumerate() {
+            if text.is_some() {
+                mask |= 1 << bit;
+            }
+        }
+        if row.confidence.is_some() {
+            mask |= 1 << 5;
+        }
+        if mask == 0 {
+            continue;
+        }
+        if !statements.contains_key(&mask) {
+            let set: Vec<String> = (0..6)
+                .filter(|bit| mask & (1 << bit) != 0)
+                .map(|bit| format!("{} = ?{}", COLUMNS[bit], bit + 1))
+                .collect();
+            let sql = format!("UPDATE edges SET {} WHERE id = ?7", set.join(", "));
+            statements.insert(mask, Stmt::prepare(db, &sql)?);
+        }
+        let stmt = &statements[&mask];
+        for (bit, text) in texts.iter().enumerate() {
+            match text {
+                Some(Some(value)) => stmt.bind_text(bit as c_int + 1, value)?,
+                Some(None) => stmt.bind_null(bit as c_int + 1)?,
+                None => {}
+            }
+        }
+        match &row.confidence {
+            Some(Number::Null) => stmt.bind_null(6)?,
+            Some(Number::Int(value)) => stmt.bind_i64(6, *value)?,
+            Some(Number::Real(value)) => stmt.bind_f64(6, *value)?,
+            None => {}
+        }
+        stmt.bind_i64(7, *id)?;
+        stmt.run()?;
+    }
+    Ok(())
+}
+
+/// A full `refresh_target_resolution` up to the collision pass, the
+/// inherited walk, the unbound settle and the certainty refresh, in one
+/// pass: the edges are read once, each pass runs on them in memory in the
+/// order the separate jobs run, and each row is written once with the
+/// columns whose final value differs from the stored one. Returns the count
+/// the certainty refresh returns, or -1 having written nothing.
+#[pyfunction]
+pub fn stage_link_fold(
+    resolver_keys: Vec<String>,
+    scores: (f64, f64, f64, f64),
+    codec: CodecFields,
+) -> PyResult<i64> {
+    let paths = paths_from(codec);
+    let settings = Settings::new(&resolver_keys, scores);
+    stage(Box::new(move |db| {
+        run_job(|| {
+            let settings = settings.ok_or(Fail::Back)?;
+            let claimed_needle = certainty::needle(CLAIMED_ENDPOINT_KEY).ok_or(Fail::Back)?;
+            let inherited_needle =
+                certainty::needle(INHERITED_ENDPOINT_KEY).ok_or(Fail::Back)?;
+            let names = certainty::qualified_names(db)?.ok_or(Fail::Back)?;
+            let edges = load_edges(db)?;
+            let inherited = plan_inherited_folded(
+                db,
+                &edges,
+                &names,
+                &paths,
+                &claimed_needle,
+                &inherited_needle,
+            )?;
+            let mut folding = Folding {
+                edges: &edges,
+                index: edges.iter().enumerate().map(|(pos, edge)| (edge.id, pos)).collect(),
+                touched: HashMap::default(),
+            };
+            for change in &inherited {
+                folding.apply(&paths, change)?;
+            }
+            let unbound = plan_unbound_folded(&folding, &names, &paths, &claimed_needle)?;
+            for change in &unbound {
+                folding.apply(&paths, change)?;
+            }
+            let lookup = Stmt::prepare(
+                db,
+                "SELECT CASE WHEN json_valid(?1) THEN json_extract(?1, '$.confidence') END",
+            )?;
+            let mut folded = Folded::default();
+            let mut resolution_changes: i64 = 0;
+            let mut writes: Vec<(i64, RowWrite)> = Vec::new();
+            for (pos, was) in edges.iter().enumerate() {
+                let now = folding.edge(pos);
+                let current = Current {
+                    id: now.id,
+                    kind: if now.kind == 2 { Kind::TestedBy } else { Kind::Target },
+                    source: now.source.as_deref(),
+                    target: now.target.as_deref(),
+                    extra: now.extra.as_deref(),
+                    tier: now.tier.as_deref(),
+                    resolution: now.resolution.as_deref(),
+                    confidence: &now.confidence,
+                };
+                let change = match certainty::decide(&current, &names, &settings, &lookup, db, &mut folded)? {
+                    Decision::Back => return Err(Fail::Back),
+                    Decision::Same => None,
+                    Decision::Change(change) => Some(change),
+                };
+                if change.as_ref().is_some_and(|c| c.resolution.is_some()) {
+                    resolution_changes += 1;
+                }
+                if !folding.touched.contains_key(&pos) && change.is_none() {
+                    continue;
+                }
+                let resolution = match change.as_ref().and_then(|c| c.resolution) {
+                    Some(value) => Some(value.to_string()),
+                    None => now.resolution.clone(),
+                };
+                let tier = match change.as_ref().and_then(|c| c.tier.clone()) {
+                    Some(value) => value,
+                    None => now.tier.clone(),
+                };
+                let confidence = match change.and_then(|c| c.confidence) {
+                    Some(value) => value,
+                    None => now.confidence.clone(),
+                };
+                let row = RowWrite {
+                    source: differs(&now.source, &was.source),
+                    target: differs(&now.target, &was.target),
+                    extra: differs(&now.extra, &was.extra),
+                    tier: differs(&tier, &was.tier),
+                    resolution: differs(&resolution, &was.resolution),
+                    confidence: differs(&confidence, &was.confidence),
+                };
+                writes.push((now.id, row));
+            }
+            drop(folding);
+            // In id order the updates walk the table once.
+            writes.sort_unstable_by_key(|(id, _)| *id);
+            write_rows(db, &writes)?;
+            Ok(resolution_changes)
         })
     }))
 }

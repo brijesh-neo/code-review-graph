@@ -34,7 +34,7 @@ const EXTRACTED_TIER: &str = "EXTRACTED";
 const FALL_BACK: i64 = -1;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     /// CALLS or REFERENCES: classified by their target.
     Target,
     /// TESTED_BY: unbound when its source names no node.
@@ -42,7 +42,7 @@ enum Kind {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-enum Number {
+pub(crate) enum Number {
     Null,
     Int(i64),
     Real(f64),
@@ -50,7 +50,7 @@ enum Number {
 
 /// `a IS NOT b` for two numbers SQLite compares numerically, or None when
 /// the comparison is not one written for here.
-fn is_not(a: &Number, b: &Number) -> Option<bool> {
+pub(crate) fn is_not(a: &Number, b: &Number) -> Option<bool> {
     const EXACT: i64 = 1 << 53;
     Some(match (a, b) {
         (Number::Null, Number::Null) => false,
@@ -71,13 +71,13 @@ fn is_not(a: &Number, b: &Number) -> Option<bool> {
 /// exactly one character, and the slots holding `"`, where every needle here
 /// starts.
 #[derive(Default)]
-struct Folded {
+pub(crate) struct Folded {
     chars: Vec<u32>,
     quotes: Vec<usize>,
 }
 
 impl Folded {
-    fn load(&mut self, text: &str) {
+    pub(crate) fn load(&mut self, text: &str) {
         self.chars.clear();
         self.quotes.clear();
         for c in text.chars() {
@@ -89,7 +89,7 @@ impl Folded {
     }
 
     /// *needle* is lowercase ASCII starting with `"`.
-    fn contains(&self, needle: &[u8]) -> bool {
+    pub(crate) fn contains(&self, needle: &[u8]) -> bool {
         self.quotes.iter().any(|&start| {
             self.chars.len() - start >= needle.len()
                 && needle
@@ -102,7 +102,7 @@ impl Folded {
 
 /// A needle for `Folded::contains`, or None when it is not one written for
 /// here.
-fn needle(key: &str) -> Option<Vec<u8>> {
+pub(crate) fn needle(key: &str) -> Option<Vec<u8>> {
     let quoted = format!("\"{key}\"");
     let ascii = quoted.is_ascii() && !quoted.contains('%') && !quoted.contains('\\');
     ascii.then(|| quoted.to_ascii_lowercase().into_bytes())
@@ -110,7 +110,7 @@ fn needle(key: &str) -> Option<Vec<u8>> {
 
 /// A column as UTF-8 text borrowed from the current row: Ok(None) for NULL,
 /// Err(()) for anything else. Valid until the statement steps again.
-unsafe fn text_column<'row>(
+pub(crate) unsafe fn text_column<'row>(
     stmt: *mut ffi::sqlite3_stmt,
     index: c_int,
 ) -> Result<Option<&'row str>, ()> {
@@ -131,7 +131,7 @@ unsafe fn text_column<'row>(
     }
 }
 
-fn number_column(stmt: *mut ffi::sqlite3_stmt, index: c_int) -> Result<Number, ()> {
+pub(crate) fn number_column(stmt: *mut ffi::sqlite3_stmt, index: c_int) -> Result<Number, ()> {
     unsafe {
         match ffi::sqlite3_column_type(stmt, index) {
             ffi::SQLITE_NULL => Ok(Number::Null),
@@ -142,7 +142,7 @@ fn number_column(stmt: *mut ffi::sqlite3_stmt, index: c_int) -> Result<Number, (
     }
 }
 
-fn step(stmt: &Stmt, db: *mut ffi::sqlite3) -> Result<bool, String> {
+pub(crate) fn step(stmt: &Stmt, db: *mut ffi::sqlite3) -> Result<bool, String> {
     match unsafe { ffi::sqlite3_step(stmt.raw) } {
         ffi::SQLITE_ROW => Ok(true),
         ffi::SQLITE_DONE => Ok(false),
@@ -150,22 +150,35 @@ fn step(stmt: &Stmt, db: *mut ffi::sqlite3) -> Result<bool, String> {
     }
 }
 
-struct Settings {
+pub(crate) struct Settings {
     resolver_keys: Vec<Vec<u8>>,
     ambiguous: Vec<u8>,
     confidence: Vec<u8>,
     scores: [f64; 4],
 }
 
-/// The columns one row needs written; None leaves a column as it is.
-struct RowChange {
-    id: i64,
-    resolution: Option<&'static str>,
-    tier: Option<Option<String>>,
-    confidence: Option<Number>,
+impl Settings {
+    /// None when a key is not one `Folded::contains` is written for.
+    pub(crate) fn new(resolver_keys: &[String], scores: (f64, f64, f64, f64)) -> Option<Settings> {
+        let keys: Option<Vec<Vec<u8>>> = resolver_keys.iter().map(|key| needle(key)).collect();
+        Some(Settings {
+            resolver_keys: keys?,
+            ambiguous: needle("ambiguous_targets").unwrap_or_default(),
+            confidence: needle("confidence").unwrap_or_default(),
+            scores: [scores.0, scores.1, scores.2, scores.3],
+        })
+    }
 }
 
-fn qualified_names(db: *mut ffi::sqlite3) -> Result<Option<HashSet<Vec<u8>>>, String> {
+/// The columns one row needs written; None leaves a column as it is.
+pub(crate) struct RowChange {
+    pub id: i64,
+    pub resolution: Option<&'static str>,
+    pub tier: Option<Option<String>>,
+    pub confidence: Option<Number>,
+}
+
+pub(crate) fn qualified_names(db: *mut ffi::sqlite3) -> Result<Option<HashSet<Vec<u8>>>, String> {
     let stmt = Stmt::prepare(db, "SELECT qualified_name FROM nodes")?;
     let mut names = HashSet::new();
     while step(&stmt, db)? {
@@ -183,7 +196,7 @@ fn qualified_names(db: *mut ffi::sqlite3) -> Result<Option<HashSet<Vec<u8>>>, St
 }
 
 /// The `$.confidence` of *extra* as SQLite reads it, or None (fall back).
-fn json_confidence(lookup: &Stmt, db: *mut ffi::sqlite3, extra: &str) -> Result<Option<Number>, String> {
+pub(crate) fn json_confidence(lookup: &Stmt, db: *mut ffi::sqlite3, extra: &str) -> Result<Option<Number>, String> {
     lookup.bind_text(1, extra)?;
     let found = step(lookup, db);
     let value = match found {
@@ -198,7 +211,103 @@ fn json_confidence(lookup: &Stmt, db: *mut ffi::sqlite3, extra: &str) -> Result<
     Ok(value)
 }
 
-fn plan(
+/// One row as the refresh reads it.
+pub(crate) struct Current<'a> {
+    pub id: i64,
+    pub kind: Kind,
+    pub source: Option<&'a str>,
+    pub target: Option<&'a str>,
+    pub extra: Option<&'a str>,
+    pub tier: Option<&'a str>,
+    pub resolution: Option<&'a str>,
+    pub confidence: &'a Number,
+}
+
+pub(crate) enum Decision {
+    /// A value not read the way SQLite does: the caller runs the SQL.
+    Back,
+    Same,
+    Change(RowChange),
+}
+
+/// The refresh's three steps for one row, in order: what it writes.
+pub(crate) fn decide(
+    row: &Current,
+    names: &HashSet<Vec<u8>>,
+    settings: &Settings,
+    lookup: &Stmt,
+    db: *mut ffi::sqlite3,
+    folded: &mut Folded,
+) -> Result<Decision, String> {
+    let Current { id, kind, source, target, extra, tier, resolution, confidence } = *row;
+    let [score_unresolved, score_ambiguous, score_inferred, score_extracted] = settings.scores;
+    let mut change = RowChange { id, resolution: None, tier: None, confidence: None };
+
+    // 1. target_resolution (CALLS, REFERENCES).
+    let unbound = match kind {
+        Kind::Target => {
+            let direct = target.is_some_and(|t| names.contains(t.as_bytes()));
+            let new = if direct { "direct" } else { "unresolved" };
+            if resolution != Some(new) {
+                change.resolution = Some(new);
+            }
+            !direct
+        }
+        Kind::TestedBy => !source.is_some_and(|s| names.contains(s.as_bytes())),
+    };
+
+    // 2. confidence_tier. A NULL extra makes every LIKE NULL, never true.
+    if let Some(extra) = extra {
+        folded.load(extra);
+    }
+    let has = |needle: &[u8]| extra.is_some() && folded.contains(needle);
+    let new_tier: Option<&str> = if unbound && has(&settings.ambiguous) {
+        Some(AMBIGUOUS_TIER)
+    } else if unbound {
+        Some(UNRESOLVED_TIER)
+    } else if settings.resolver_keys.iter().any(|key| has(key)) {
+        Some(INFERRED_TIER)
+    } else if matches!(tier, Some(AMBIGUOUS_TIER) | Some(UNRESOLVED_TIER)) {
+        Some(EXTRACTED_TIER)
+    } else {
+        tier
+    };
+    if new_tier != tier {
+        change.tier = Some(new_tier.map(str::to_owned));
+    }
+
+    // 3. confidence, from the tier just written.
+    let new_confidence = match new_tier {
+        Some(UNRESOLVED_TIER) => Number::Real(score_unresolved),
+        Some(AMBIGUOUS_TIER) => Number::Real(score_ambiguous),
+        _ => {
+            let from_extra = match extra {
+                Some(e) if has(&settings.confidence) => match json_confidence(lookup, db, e)? {
+                    Some(value) => value,
+                    None => return Ok(Decision::Back),
+                },
+                _ => Number::Null,
+            };
+            match from_extra {
+                Number::Null if new_tier == Some(INFERRED_TIER) => Number::Real(score_inferred),
+                Number::Null => Number::Real(score_extracted),
+                value => value,
+            }
+        }
+    };
+    match is_not(confidence, &new_confidence) {
+        None => return Ok(Decision::Back),
+        Some(true) => change.confidence = Some(new_confidence),
+        Some(false) => {}
+    }
+    Ok(if change.resolution.is_some() || change.tier.is_some() || change.confidence.is_some() {
+        Decision::Change(change)
+    } else {
+        Decision::Same
+    })
+}
+
+pub(crate) fn plan(
     db: *mut ffi::sqlite3,
     settings: &Settings,
     scope_floor: Option<i64>,
@@ -235,7 +344,6 @@ fn plan(
     if let Some(floor) = scope_floor {
         scan.bind_i64(1, floor)?;
     }
-    let [score_unresolved, score_ambiguous, score_inferred, score_extracted] = settings.scores;
     let mut changes = Vec::new();
     let mut resolution_changes: i64 = 0;
     let mut folded = Folded::default();
@@ -259,79 +367,23 @@ fn plan(
         };
         let Ok(confidence) = number_column(raw, 7) else { return Ok(None) };
         let kind = if kind == "TESTED_BY" { Kind::TestedBy } else { Kind::Target };
-        let mut change = RowChange { id, resolution: None, tier: None, confidence: None };
-
-        // 1. target_resolution (CALLS, REFERENCES).
-        let unbound = match kind {
-            Kind::Target => {
-                let direct = target.is_some_and(|t| names.contains(t.as_bytes()));
-                let new = if direct { "direct" } else { "unresolved" };
-                if resolution != Some(new) {
-                    change.resolution = Some(new);
+        let current = Current { id, kind, source, target, extra, tier, resolution, confidence: &confidence };
+        match decide(&current, &names, settings, &lookup, db, &mut folded)? {
+            Decision::Back => return Ok(None),
+            Decision::Same => {}
+            Decision::Change(change) => {
+                if change.resolution.is_some() {
                     resolution_changes += 1;
                 }
-                !direct
+                changes.push(change);
             }
-            Kind::TestedBy => !source.is_some_and(|s| names.contains(s.as_bytes())),
-        };
-
-        // 2. confidence_tier. A NULL extra makes every LIKE NULL, never true.
-        if let Some(extra) = extra {
-            folded.load(extra);
-        }
-        let has = |needle: &[u8]| extra.is_some() && folded.contains(needle);
-        let new_tier: Option<&str> = if unbound && has(&settings.ambiguous) {
-            Some(AMBIGUOUS_TIER)
-        } else if unbound {
-            Some(UNRESOLVED_TIER)
-        } else if settings.resolver_keys.iter().any(|key| has(key)) {
-            Some(INFERRED_TIER)
-        } else if matches!(tier, Some(AMBIGUOUS_TIER) | Some(UNRESOLVED_TIER)) {
-            Some(EXTRACTED_TIER)
-        } else {
-            tier
-        };
-        if new_tier != tier {
-            change.tier = Some(new_tier.map(str::to_owned));
-        }
-
-        // 3. confidence, from the tier just written.
-        let new_confidence = match new_tier {
-            Some(UNRESOLVED_TIER) => Number::Real(score_unresolved),
-            Some(AMBIGUOUS_TIER) => Number::Real(score_ambiguous),
-            _ => {
-                let from_extra = match extra {
-                    Some(e) if has(&settings.confidence) => {
-                        match json_confidence(&lookup, db, e)? {
-                            Some(value) => value,
-                            None => return Ok(None),
-                        }
-                    }
-                    _ => Number::Null,
-                };
-                match from_extra {
-                    Number::Null if new_tier == Some(INFERRED_TIER) => {
-                        Number::Real(score_inferred)
-                    }
-                    Number::Null => Number::Real(score_extracted),
-                    value => value,
-                }
-            }
-        };
-        match is_not(&confidence, &new_confidence) {
-            None => return Ok(None),
-            Some(true) => change.confidence = Some(new_confidence),
-            Some(false) => {}
-        }
-        if change.resolution.is_some() || change.tier.is_some() || change.confidence.is_some() {
-            changes.push(change);
         }
     }
     Ok(Some((changes, resolution_changes)))
 }
 
 /// One UPDATE per changed row, setting only the columns that change.
-fn write(db: *mut ffi::sqlite3, changes: &[RowChange]) -> Result<(), String> {
+pub(crate) fn write(db: *mut ffi::sqlite3, changes: &[RowChange]) -> Result<(), String> {
     const COLUMNS: [&str; 3] = ["target_resolution", "confidence_tier", "confidence"];
     let mut statements: [Option<Stmt>; 8] = Default::default();
     for change in changes {
@@ -380,15 +432,8 @@ pub fn stage_certainty_refresh(
     scores: (f64, f64, f64, f64),
     scope_floor: Option<i64>,
 ) -> PyResult<i64> {
-    let keys: Option<Vec<Vec<u8>>> = resolver_keys.iter().map(|key| needle(key)).collect();
-    let Some(keys) = keys else {
+    let Some(settings) = Settings::new(&resolver_keys, scores) else {
         return stage(Box::new(|_| Ok(FALL_BACK)));
-    };
-    let settings = Settings {
-        resolver_keys: keys,
-        ambiguous: needle("ambiguous_targets").unwrap_or_default(),
-        confidence: needle("confidence").unwrap_or_default(),
-        scores: [scores.0, scores.1, scores.2, scores.3],
     };
     stage(Box::new(move |db| {
         let Some((changes, resolution_changes)) = plan(db, &settings, scope_floor)? else {

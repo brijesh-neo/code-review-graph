@@ -432,6 +432,7 @@ fn crg_fast(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(resolve::stage_bare_resolve_pair, module)?)?;
     module.add_function(wrap_pyfunction!(resolve::stage_inherited_resolve, module)?)?;
     module.add_function(wrap_pyfunction!(resolve::stage_unbound_settle, module)?)?;
+    module.add_function(wrap_pyfunction!(resolve::stage_link_fold, module)?)?;
     module.add_function(wrap_pyfunction!(communities::stage_file_communities, module)?)?;
     module.add_function(wrap_pyfunction!(flows::stage_flow_trace, module)?)?;
     module.add_function(wrap_pyfunction!(leiden::stage_leiden_read, module)?)?;

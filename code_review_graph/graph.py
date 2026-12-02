@@ -4253,6 +4253,11 @@ class GraphStore:
         # takes up edges an earlier pass settled.
         try:
             self._collect_endpoint_rows()
+            folded = self._native_link_fold()
+            if folded >= 0:
+                self._resolution_guessed = False
+                self._settle_collision_endpoints(None)
+                return folded
             self._resolve_inherited_endpoints()
             self._settle_unbound_endpoints()
             # Read before the refresh's own writes; triggers off before them.
@@ -4280,6 +4285,23 @@ class GraphStore:
             if getattr(self, "_certainty_scope_floor", None) is not None:
                 self._end_certainty_scope()
         return changed
+
+    def _native_link_fold(self) -> int:
+        """A full refresh's inherited, unbound and certainty passes in one job.
+
+        The edges are read once, the three passes run on them in memory in
+        the order the separate jobs run, and each row is written once. Only
+        without the certainty capture (a full refresh). Returns the certainty
+        refresh's count, or -1 having written nothing: the caller then runs
+        the passes one by one.
+        """
+        if not self._native_sql or getattr(self, "_certainty_scope_floor", None) is not None:
+            return -1
+        return self._native_resolver_job(
+            "stage_link_fold",
+            list(_RESOLVER_BOUND_KEYS),
+            (_SCORE_UNRESOLVED, _SCORE_AMBIGUOUS, _SCORE_INFERRED, _SCORE_EXTRACTED),
+        )
 
     def _native_certainty_refresh(self, scope_floor: Optional[int] = None) -> int:
         """The four UPDATEs of ``_certainty_refresh_sql`` in one native pass.
