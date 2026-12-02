@@ -26,6 +26,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePath
+from stat import S_ISLNK
 from typing import Any, NamedTuple, Optional
 
 try:
@@ -741,6 +742,29 @@ def _python_unreachable_import_positions(
     return frozenset(visitor.positions)
 
 
+# The dead call and import positions the native engine computed for one
+# source (``fast_parser.python_static_passes``), so the extraction of that
+# source skips the ``ast`` passes above. Compared by identity: only the
+# very bytes object the native pass read matches.
+_PY_NATIVE_STATIC: list[
+    Optional[tuple[bytes, frozenset[tuple[int, int]], frozenset[tuple[int, int]]]]
+] = [None]
+
+
+def _python_dead_call_positions(source: bytes) -> frozenset[tuple[int, int]]:
+    native = _PY_NATIVE_STATIC[0]
+    if native is not None and native[0] is source:
+        return native[1]
+    return _python_unreachable_call_positions(source)
+
+
+def _python_dead_import_positions(source: bytes) -> frozenset[tuple[int, int]]:
+    native = _PY_NATIVE_STATIC[0]
+    if native is not None and native[0] is source:
+        return native[2]
+    return _python_unreachable_import_positions(source)
+
+
 # ---------------------------------------------------------------------------
 # Non-Python static dead-guard detection (tree-sitter ancestor walk).
 #
@@ -978,6 +1002,12 @@ def _install_hint_for_probe_failure(detail: str) -> str | None:
             "or rebuild its native extensions"
         )
     return None
+
+
+@lru_cache(maxsize=8192)
+def _parent_text(file_path: str) -> str:
+    """``str(Path(file_path).parent)``, memoised: module lookups key on it per call."""
+    return str(Path(file_path).parent)
 
 
 def _run_parser_load_probe(grammar: str, timeout_seconds: float) -> bool:
@@ -2878,6 +2908,55 @@ def _resolved_dir(directory: str) -> str:
         return ""
 
 
+def _resolved_path(path: str | Path) -> Path:
+    """``Path(path).resolve()`` with one ``lstat`` where that suffices.
+
+    An absolute path whose last component is missing, or exists and is not a
+    symlink, resolves to its resolved parent (cached like every ``_resolved_dir``
+    lookup) plus its name. Anything else, and Windows, where ``resolve`` also
+    fixes the spelling, takes the full ``resolve``.
+    """
+    path = Path(path)
+    if os.name != "nt" and path.is_absolute():
+        try:
+            file_stat = os.lstat(path)
+        except FileNotFoundError:
+            # Non-strict ``resolve`` keeps a missing last component as it is,
+            # after its resolved parent (missing or not).
+            if path.name not in ("", ".", ".."):
+                parent = _resolved_dir(str(path.parent))
+                if parent:
+                    return Path(parent) / path.name
+            return path.resolve()
+        except OSError:
+            return path.resolve()
+        if not S_ISLNK(file_stat.st_mode):
+            parent = _resolved_dir(str(path.parent))
+            if parent:
+                return Path(parent) / path.name
+    return path.resolve()
+
+
+def _resolved_file(module_file: str | Path) -> tuple[Path, os.stat_result]:
+    """``Path(module_file).resolve()`` and the target's ``stat()``, in one syscall.
+
+    An absolute path whose last component is not a symlink resolves to its
+    resolved parent (cached like every ``_resolved_dir`` lookup) plus its
+    name, and its ``lstat`` is its ``stat``. Anything else, and Windows, where
+    ``resolve`` also fixes the spelling, takes the full ``resolve``. Raises
+    ``OSError`` or ``ValueError`` where ``resolve().stat()`` would.
+    """
+    path = Path(module_file)
+    if os.name != "nt" and path.is_absolute():
+        file_stat = os.lstat(path)
+        if not S_ISLNK(file_stat.st_mode):
+            parent = _resolved_dir(str(path.parent))
+            if parent:
+                return Path(parent) / path.name, file_stat
+    resolved = path.resolve()
+    return resolved, resolved.stat()
+
+
 def _strip_prefix(normalized: str, root: str) -> Optional[str]:
     if normalized == root:
         return ""
@@ -4245,6 +4324,10 @@ class CodeParser:
         # files never existed on disk. See ``forget.forget_files``.
         self._excluded_files: set[str] = set()
         self._export_symbol_cache: dict[str, Optional[str]] = {}
+        self._js_export_facts_cache: dict[
+            str, tuple[str, set[str], list[tuple[list[tuple[str, str]], Optional[str], bool]]]
+        ] = {}
+        self._test_path_cache: dict[str, bool] = {}
         self._tsconfig_resolver = TsconfigResolver()
         self._workspace_resolver = WorkspaceResolver(
             repo_root=self._repo_root, file_exists=self._file_exists_exact,
@@ -4471,6 +4554,8 @@ class CodeParser:
         self._ruby_load_roots_cache.clear()
         self._python_reexport_cache.clear()
         self._export_symbol_cache.clear()
+        self._js_export_facts_cache.clear()
+        self._test_path_cache.clear()
         self._dart_pubspec_cache.clear()
         self._rust_project_cache.clear()
         self._tsconfig_resolver = TsconfigResolver()
@@ -4614,6 +4699,17 @@ class CodeParser:
         directory conventions from the path relative to the root, and an
         absolute path with no root silently loses them.
         """
+        # A path outside Python packages is judged from its text alone, and
+        # the call parser asks once per call site; remember those answers.
+        # A ``.py`` path may read package markers off disk, so it is not kept.
+        key = path if isinstance(path, str) else None
+        if key is not None and not key.endswith(".py"):
+            cached = self._test_path_cache.get(key)
+            if cached is None:
+                if len(self._test_path_cache) >= self._MODULE_CACHE_MAX:
+                    self._test_path_cache.clear()
+                cached = self._test_path_cache[key] = is_test_file(key, self._repo_root)
+            return cached
         return is_test_file(path, self._repo_root)
 
     def parse_file(self, path: Path) -> tuple[list[NodeInfo], list[EdgeInfo]]:
@@ -10291,8 +10387,7 @@ class CodeParser:
         if not module_file.endswith(".py"):
             return {}
         try:
-            module_path = Path(module_file).resolve()
-            file_stat = module_path.stat()
+            module_path, file_stat = _resolved_file(module_file)
         except (OSError, ValueError):
             return {}
         resolved = normalize_file_path(module_path)
@@ -10340,8 +10435,7 @@ class CodeParser:
     ) -> dict[str, tuple[str, str]]:
         """Resolve class names in one module without borrowing caller names."""
         try:
-            module_path = Path(module_file).resolve()
-            file_stat = module_path.stat()
+            module_path, file_stat = _resolved_file(module_file)
             source = module_path.read_bytes()
         except (OSError, RuntimeError, ValueError):
             return {}
@@ -10989,8 +11083,7 @@ class CodeParser:
         if not module_file.endswith(".py"):
             return {}
         try:
-            module_path = Path(module_file).resolve()
-            file_stat = module_path.stat()
+            module_path, file_stat = _resolved_file(module_file)
         except (OSError, ValueError):
             return {}
         resolved = normalize_file_path(module_path)
@@ -17939,7 +18032,7 @@ class CodeParser:
         if (
             language == "python"
             and (child.start_point[0] + 1, child.start_point[1])
-            in _python_unreachable_call_positions(source)
+            in _python_dead_call_positions(source)
         ):
             return True
 
@@ -17950,7 +18043,11 @@ class CodeParser:
         # whose if (false) stays live.
         if language == "rust" and _is_in_rust_dead_guard(child):
             return True
-        if language != "python" and _is_in_static_dead_guard(child):
+        if language != "python" and (
+            child.in_static_dead_guard()
+            if fast_parser.is_fast_node(child)
+            else _is_in_static_dead_guard(child)
+        ):
             return True
 
         call_name = self._get_call_name(child, language, source)
@@ -20823,8 +20920,7 @@ class CodeParser:
     ) -> dict[str, str]:
         """Return exported names mapped to their repository-local origin files."""
         try:
-            module_path = Path(module_file).resolve()
-            file_stat = module_path.stat()
+            module_path, file_stat = _resolved_file(module_file)
         except (OSError, ValueError):
             return {}
         resolved_module = normalize_file_path(module_path)
@@ -20971,9 +21067,9 @@ class CodeParser:
         configured repository root when there is one, else the nearest VCS
         checkout at or above the caller.
         """
-        caller_dir = Path(file_path).resolve().parent
         if self._repo_root is not None:
             return self._repo_root
+        caller_dir = _resolved_path(file_path).parent
         for candidate in (caller_dir, *caller_dir.parents):
             if (candidate / ".git").exists() or (candidate / ".svn").exists():
                 return candidate
@@ -21077,6 +21173,45 @@ class CodeParser:
 
         return not _should_ignore(relative, patterns)
 
+    # Languages whose imports go through the workspace and npm alias resolvers.
+    _PACKAGE_IMPORT_LANGUAGES = frozenset({"javascript", "typescript", "tsx", "vue", "svelte"})
+
+    def worker_setup(self, rel_paths: list[str]) -> dict[str, Any]:
+        """What each parse worker of this repository would compute alike at its start.
+
+        The ignore patterns, and for JS/TS-like files the root workspace and
+        the local package index. A worker takes them with
+        :meth:`seed_worker_setup` instead of walking the repository itself.
+        Each value is what the worker's own lookup returns for the same files.
+        """
+        root = self._repo_root
+        if root is None:
+            return {}
+        setup: dict[str, Any] = {
+            "root": str(root),
+            "ignore": {str(root): self._ignore_patterns(root)},
+        }
+        packages = any(
+            self._extension_map.get(Path(rel).suffix.lower()) in self._PACKAGE_IMPORT_LANGUAGES
+            for rel in rel_paths
+        )
+        if packages:
+            setup["workspace"] = self._workspace_resolver.root_workspace()
+            setup["packages"] = self._npm_alias_resolver.local_package_roots()
+        return setup
+
+    def seed_worker_setup(self, setup: dict[str, Any]) -> None:
+        """Take :meth:`worker_setup` results computed for this same repository."""
+        if not setup or setup.get("root") != str(self._repo_root):
+            return
+        for key, patterns in setup.get("ignore", {}).items():
+            self._ignore_patterns_cache.setdefault(key, patterns)
+        workspace = setup.get("workspace")
+        if workspace is not None:
+            self._workspace_resolver.seed_root_workspace(*workspace)
+        if "packages" in setup:
+            self._npm_alias_resolver.seed_local_package_roots(setup["packages"])
+
     def _ignore_patterns(self, boundary: Path) -> Optional[list[str]]:
         """The ignore patterns in force under *boundary*, or ``None``."""
         key = str(boundary)
@@ -21149,7 +21284,7 @@ class CodeParser:
         # Cached beside the module lookups so the same clears drop it. Each
         # miss walks the search roots on disk, and most names are not
         # packages, so the misses are what repeat.
-        cache_key = f"python-namespace:{Path(file_path).parent}:{module}"
+        cache_key = f"python-namespace:{_parent_text(file_path)}:{module}"
         if cache_key in self._module_file_cache:
             cached = self._module_file_cache[cache_key]
             return Path(cached) if cached is not None else None
@@ -21222,7 +21357,7 @@ class CodeParser:
         # A repository path can be a symlink to a file elsewhere; only a file
         # that really lives inside the repository is read.
         try:
-            real_path = Path(module_file).resolve()
+            real_path = _resolved_path(module_file)
         except (OSError, ValueError):
             real_path = None
         module_name = (
@@ -21469,7 +21604,7 @@ class CodeParser:
         if candidate.is_absolute():
             boundary = self._import_repo_boundary(file_path)
             try:
-                resolved = candidate.resolve()
+                resolved = _resolved_path(candidate)
             except (OSError, ValueError):
                 return None
             if not self._path_is_within(resolved, boundary):
@@ -21494,7 +21629,7 @@ class CodeParser:
         is another checkout or a site-packages copy, not this repository's
         module.
         """
-        caller_dir = Path(file_path).resolve().parent
+        caller_dir = _resolved_path(file_path).parent
         boundary = self._import_repo_boundary(file_path)
         leading_dots = len(module) - len(module.lstrip("."))
         module_name = module[leading_dots:]
@@ -21546,6 +21681,25 @@ class CodeParser:
         self, module: str, file_path: str,
     ) -> Optional[str]:
         """Resolve a Python module without traversing above the repository."""
+        # The answer depends only on the caller's resolved directory; cached
+        # beside the module lookups so the same clears drop it.
+        try:
+            caller_dir = _resolved_path(file_path).parent
+        except (OSError, ValueError):
+            return self._find_python_module_in_repo(module, file_path)
+        cache_key = f"python-in-repo:{caller_dir}:{module}"
+        if cache_key in self._module_file_cache:
+            return self._module_file_cache[cache_key]
+        found = self._find_python_module_in_repo(module, file_path)
+        if len(self._module_file_cache) >= self._MODULE_CACHE_MAX:
+            self._module_file_cache.clear()
+        self._module_file_cache[cache_key] = found
+        return found
+
+    def _find_python_module_in_repo(
+        self, module: str, file_path: str,
+    ) -> Optional[str]:
+        """:meth:`_resolve_python_module_in_repo` without its cache."""
         search_roots, boundary, relative = self._python_module_search(
             module, file_path,
         )
@@ -21553,8 +21707,12 @@ class CodeParser:
         for root in search_roots:
             base = root / relative
             for candidate in self._python_module_candidates(base, has_tail):
+                if candidate.name not in self._dir_entry_names(candidate.parent):
+                    # Not on disk under this exact name, so not a file the
+                    # case-exact probe of its resolved path would accept.
+                    continue
                 try:
-                    resolved = candidate.resolve()
+                    resolved = _resolved_path(candidate)
                 except (OSError, ValueError):
                     continue
                 if not self._path_is_within(resolved, boundary):
@@ -22022,7 +22180,7 @@ class CodeParser:
         own directory -- so it is part of the cache key, not just an
         argument. See :class:`_ImportSpec`.
         """
-        caller_dir = str(Path(file_path).parent)
+        caller_dir = _parent_text(file_path)
         prefix = f"{language}:{form}" if form else language
         cache_key = f"{prefix}:{caller_dir}:{module}"
         if cache_key in self._module_file_cache:
@@ -22065,7 +22223,7 @@ class CodeParser:
             # ``source ./lib.sh`` or ``source lib.sh`` — resolve relative
             # to the caller's directory. See: #197
             try:
-                target = (caller_dir / module).resolve()
+                target = _resolved_path(caller_dir / module)
                 if target.is_file():
                     return str(target)
             except (OSError, ValueError):
@@ -22077,7 +22235,7 @@ class CodeParser:
             # the caller's directory. Non-relative targets (URLs, bare
             # identifiers like ``nixpkgs``) are left unresolved.
             try:
-                target = (caller_dir / module).resolve()
+                target = _resolved_path(caller_dir / module)
                 if target.is_file():
                     return str(target)
             except (OSError, ValueError):
@@ -22091,7 +22249,7 @@ class CodeParser:
             # module string as the edge target).
             if module.endswith(".zig"):
                 try:
-                    target = (caller_dir / module).resolve()
+                    target = _resolved_path(caller_dir / module)
                     if target.is_file():
                         return str(target)
                 except (OSError, ValueError):
@@ -22312,7 +22470,7 @@ class CodeParser:
             if "/" in module or module.endswith(".php"):
                 try:
                     boundary = self._php_repository_boundary(caller_dir)
-                    target = (caller_dir / module).resolve()
+                    target = _resolved_path(caller_dir / module)
                 except (OSError, RuntimeError, ValueError):
                     return None
                 if boundary is not None and _path_is_within(target, boundary) and target.is_file():
@@ -22535,7 +22693,7 @@ class CodeParser:
         # Memoised on the same cache, with the same key shape and eviction
         # cap, as :meth:`_resolve_module_to_file`; the ``go-pkg`` prefix keeps
         # a package directory from colliding with a file resolution.
-        cache_key = f"go-pkg:{Path(file_path).parent}:{module}"
+        cache_key = f"go-pkg:{_parent_text(file_path)}:{module}"
         if cache_key in self._module_file_cache:
             cached = self._module_file_cache[cache_key]
             return Path(cached) if cached else None
@@ -22550,7 +22708,7 @@ class CodeParser:
     ) -> Optional[Path]:
         """The uncached body of :meth:`_resolve_go_package_dir`."""
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = _resolved_path(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         boundary = self._import_repo_boundary(file_path)
@@ -22757,7 +22915,7 @@ class CodeParser:
         if not module:
             return None
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = _resolved_path(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         boundary = self._import_repo_boundary(file_path)
@@ -22893,7 +23051,7 @@ class CodeParser:
         if not module:
             return None
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = _resolved_path(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         boundary = self._import_repo_boundary(file_path)
@@ -22965,7 +23123,7 @@ class CodeParser:
     ) -> Optional[tuple[Path, Path, Path, dict[str, Path], Path]]:
         """Discover a bounded Cargo crate/workspace once per source directory."""
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = _resolved_path(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         if self._repo_root is not None and not _path_is_within(
@@ -23393,7 +23551,7 @@ class CodeParser:
         module_path = Path(module)
         if language == "python" and module_path.is_absolute():
             try:
-                candidate = module_path.resolve()
+                candidate = _resolved_path(module_path)
             except (OSError, ValueError):
                 return None
             boundary = self._import_repo_boundary(file_path)
@@ -23437,7 +23595,7 @@ class CodeParser:
         # A repository path can be a symlink to a file elsewhere; only a file
         # that really lives inside the repository is read.
         try:
-            real_path: Optional[Path] = Path(module_file).resolve()
+            real_path: Optional[Path] = _resolved_path(module_file)
         except (OSError, ValueError):
             real_path = None
         origin = (
@@ -23470,76 +23628,35 @@ class CodeParser:
             return None
         seen.add(key)
 
-        path = Path(module_file)
-        language = self.detect_language(path)
-        if language not in ("javascript", "typescript", "tsx", "vue"):
+        facts = self._js_export_facts(module_file)
+        if facts is None:
             return None
-
-        try:
-            source = path.read_bytes()
-        except (OSError, PermissionError):
-            return None
-
-        parser = self._get_parser(language)
-        if not parser:
-            return None
-
-        tree = parser.parse(source)
+        language, defined_names, exports = facts
 
         # Direct local definition/export in the module file.
-        import_map, defined_names = self._collect_file_scope(
-            tree.root_node, language, source, module_file,
-        )
         if symbol_name in defined_names:
             result = self._qualify(symbol_name, module_file, None)
             self._export_symbol_cache[cache_key] = result
             return result
 
-        for child in tree.root_node.children:
-            if child.type != "export_statement":
-                continue
-
-            export_clause = None
-            target_module = None
-            has_star_export = False
-
-            for sub in child.children:
-                if sub.type == "export_clause":
-                    export_clause = sub
-                elif sub.type == "string":
-                    target_module = sub.text.decode("utf-8", errors="replace").strip("'\"")
-                elif sub.type == "*":
-                    has_star_export = True
-
+        for specifiers, target_module, has_star_export in exports:
             # Re-exported names: export { Foo as Bar } from './x'
-            if export_clause is not None:
-                for spec in export_clause.children:
-                    if spec.type != "export_specifier":
-                        continue
-                    names = [
-                        part.text.decode("utf-8", errors="replace")
-                        for part in spec.children
-                        if part.type in ("identifier", "property_identifier")
-                    ]
-                    if not names:
-                        continue
-                    exported_name = names[-1]
-                    original_name = names[0]
-                    if exported_name != symbol_name:
-                        continue
-                    if target_module:
-                        resolved_module = self._resolve_module_to_file(
-                            target_module, module_file, language,
-                        )
-                        if resolved_module:
-                            result = self._resolve_exported_symbol(
-                                resolved_module, original_name, seen,
-                            ) or self._qualify(original_name, resolved_module, None)
-                            self._export_symbol_cache[cache_key] = result
-                            return result
-                    result = self._qualify(original_name, module_file, None)
-                    self._export_symbol_cache[cache_key] = result
-                    return result
+            for exported_name, original_name in specifiers:
+                if exported_name != symbol_name:
+                    continue
+                if target_module:
+                    resolved_module = self._resolve_module_to_file(
+                        target_module, module_file, language,
+                    )
+                    if resolved_module:
+                        result = self._resolve_exported_symbol(
+                            resolved_module, original_name, seen,
+                        ) or self._qualify(original_name, resolved_module, None)
+                        self._export_symbol_cache[cache_key] = result
+                        return result
+                result = self._qualify(original_name, module_file, None)
+                self._export_symbol_cache[cache_key] = result
+                return result
 
             # Star re-export: export * from './x'
             if has_star_export and target_module:
@@ -23556,6 +23673,70 @@ class CodeParser:
 
         self._export_symbol_cache[cache_key] = None
         return None
+
+    def _js_export_facts(
+        self, module_file: str,
+    ) -> Optional[tuple[str, set[str], list[tuple[list[tuple[str, str]], Optional[str], bool]]]]:
+        """A JS/TS module's top-level names and export statements, read once.
+
+        :meth:`_resolve_exported_symbol` is asked about many names of the same
+        module; parsing the file again for each name was most of its cost.
+        Returns ``(language, defined_names, exports)`` where each export is
+        ``(specifiers, target_module, has_star)`` in source order and each
+        specifier is ``(exported_name, original_name)``; None when the module
+        is not JS/TS or cannot be read (not remembered, as before).
+        """
+        cached = self._js_export_facts_cache.get(module_file)
+        if cached is not None:
+            return cached
+        path = Path(module_file)
+        language = self.detect_language(path)
+        if language not in ("javascript", "typescript", "tsx", "vue"):
+            return None
+        try:
+            source = path.read_bytes()
+        except (OSError, PermissionError):
+            return None
+        parser = self._get_parser(language)
+        if not parser:
+            return None
+        tree = parser.parse(source)
+        _, defined_names = self._collect_file_scope(
+            tree.root_node, language, source, module_file,
+        )
+        exports: list[tuple[list[tuple[str, str]], Optional[str], bool]] = []
+        for child in tree.root_node.children:
+            if child.type != "export_statement":
+                continue
+            export_clause = None
+            target_module = None
+            has_star_export = False
+            for sub in child.children:
+                if sub.type == "export_clause":
+                    export_clause = sub
+                elif sub.type == "string":
+                    target_module = sub.text.decode("utf-8", errors="replace").strip("'\"")
+                elif sub.type == "*":
+                    has_star_export = True
+            specifiers: list[tuple[str, str]] = []
+            if export_clause is not None:
+                for spec in export_clause.children:
+                    if spec.type != "export_specifier":
+                        continue
+                    names = [
+                        part.text.decode("utf-8", errors="replace")
+                        for part in spec.children
+                        if part.type in ("identifier", "property_identifier")
+                    ]
+                    if names:
+                        specifiers.append((names[-1], names[0]))
+            if specifiers or has_star_export:
+                exports.append((specifiers, target_module, has_star_export))
+        facts = (language, defined_names, exports)
+        if len(self._js_export_facts_cache) >= self._MODULE_CACHE_MAX:
+            self._js_export_facts_cache.clear()
+        self._js_export_facts_cache[module_file] = facts
+        return facts
 
     def _qualify(self, name: str, file_path: str, enclosing_class: Optional[str]) -> str:
         """Create a qualified name: file_path::ClassName.name or file_path::name.
@@ -24887,7 +25068,7 @@ class CodeParser:
         """``TYPE_CHECKING`` wins: such an import never runs, even in a function."""
         if (
             (node.start_point[0] + 1, node.start_point[1])
-            in _python_unreachable_import_positions(source)
+            in _python_dead_import_positions(source)
         ):
             return IMPORT_CONTEXT_TYPE_ONLY
         current = node.parent

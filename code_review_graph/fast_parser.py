@@ -13,12 +13,24 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from .parser import CodeParser, EdgeInfo
 
 
 def is_fast_node(node) -> bool:
     """Whether *node* belongs to a tree the native engine parsed."""
     return type(node).__module__ == "crg_fast"
+
+
+def is_fast_parser(parser: CodeParser) -> bool:
+    """Whether *parser* parses Python with the native engine."""
+    from .parser import fast_engine_enabled
+
+    if not fast_engine_enabled():
+        return False
+    ts_parser = parser._get_parser("python")
+    return ts_parser is not None and type(ts_parser).__module__ == "crg_fast"
 
 
 def module_property_return_annotations(
@@ -53,6 +65,69 @@ def module_property_return_annotations(
     return properties
 
 
+def _native_static_ready(source: bytes) -> bool:
+    """Whether the native static passes read *source* as ``ast`` would.
+
+    ``ast`` positions count lines and UTF-8 bytes as tree-sitter does unless
+    the file holds a NUL, a byte order mark or a lone carriage return, and
+    its names equal the spelled ones only when the text is NFKC-normal.
+    """
+    import unicodedata
+
+    if b"\x00" in source or source.startswith(b"\xef\xbb\xbf"):
+        return False
+    if b"\r" in source and source.count(b"\r") != source.count(b"\r\n"):
+        return False
+    if source.isascii():
+        return True
+    try:
+        text = source.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return unicodedata.is_normalized("NFKC", text)
+
+
+def _native_local_names(local_names, _parameter_names):
+    return local_names
+
+
+def python_static_passes(root, source: bytes):
+    """The ``ast`` passes of one Python file: ``(dead calls, function scopes,
+    local names callback)``.
+
+    Computed from the native tree when it reads as ``ast`` would, else by
+    the legacy passes. Either way the dead import positions are left where
+    ``_python_import_context`` finds them for this same *source* object.
+    """
+    import crg_fast
+
+    from . import parser as legacy
+
+    native = legacy._PY_NATIVE_STATIC[0]
+    if native is not None and native[0] is source:
+        cached = _STATIC_SCOPES[0]
+        if cached is not None and cached[0] is source:
+            return native[1], cached[1], _native_local_names
+    found = (
+        crg_fast.python_static_passes(root) if _native_static_ready(source) else None
+    )
+    if found is None:
+        legacy._PY_NATIVE_STATIC[0] = None
+        _STATIC_SCOPES[0] = None
+        return (
+            legacy._python_unreachable_call_positions(source),
+            legacy._python_function_scope_bindings(source),
+            legacy._python_function_local_names,
+        )
+    calls, imports, scopes = found
+    legacy._PY_NATIVE_STATIC[0] = (source, calls, imports)
+    _STATIC_SCOPES[0] = (source, scopes)
+    return calls, scopes, _native_local_names
+
+
+_STATIC_SCOPES: list = [None]
+
+
 def collect_python_receiver_evidence(
     parser: CodeParser, root, file_path: str, source: bytes,
 ) -> tuple[dict[tuple[int, str], tuple[str, str]], list[EdgeInfo]]:
@@ -63,9 +138,6 @@ def collect_python_receiver_evidence(
         _PY_EXPR_RECEIVER_KEY,
         EdgeInfo,
         _PyReceiverContext,
-        _python_function_local_names,
-        _python_function_scope_bindings,
-        _python_unreachable_call_positions,
     )
 
     module_bindings: dict[str, set[str]] = {}
@@ -144,41 +216,15 @@ def collect_python_receiver_evidence(
 
     evidence: dict[tuple[int, str], tuple[str, str]] = {}
     property_read_edges: list[EdgeInfo] = []
-    unreachable_positions = _python_unreachable_call_positions(source)
-    function_scopes = _python_function_scope_bindings(source)
-
-    def bind_targets(
-        left, value, type_node, env, class_fields, current_class,
-        instance_receiver_name, class_receiver_name,
-    ) -> None:
-        for name, path in parser._python_binding_targets(left):
-            bound = parser._python_binding_evidence(
-                value, type_node, path, context,
-                env, class_fields, current_class, instance_receiver_name,
-                class_receiver_name,
-            )
-            if bound is not None:
-                env[name] = bound
-
-    def expression_class_evidence(
-        expression, env, class_fields, current_class,
-        instance_receiver_name, class_receiver_name,
-    ):
-        return parser._python_expression_class_evidence(
-            expression, env, class_fields, current_class, context,
-            instance_receiver_name, class_receiver_name,
-        )
+    unreachable_positions, function_scopes, local_names = python_static_passes(
+        root, source,
+    )
 
     def property_read(
-        owner_class: str, property_name: str, owner,
+        definition: tuple[str, str, str], property_name: str, owner,
         current_function: Optional[str], current_class: Optional[str],
         class_receiver_name: Optional[str], line: int,
     ) -> None:
-        definition = parser._python_property_definition(
-            owner_class, property_name, context,
-        )
-        if definition is None:
-            return
         if (
             owner is not None
             and owner.type == "identifier"
@@ -202,20 +248,19 @@ def collect_python_receiver_evidence(
         ))
 
     callbacks = SimpleNamespace(
-        class_fields=lambda node: parser._collect_python_class_fields(node, context),
-        typed_parameters=lambda node: parser._collect_function_typed_parameters(
-            node, "python",
-        ),
-        local_names=_python_function_local_names,
-        bind_targets=bind_targets,
-        expression_class_evidence=expression_class_evidence,
+        local_names=local_names,
         property_read=property_read,
-        expression_receiver_evidence=lambda node: (
-            parser._python_expression_receiver_evidence(node, context)
+        module_returns=parser._python_module_return_annotations,
+        property_definition=lambda owner_type, member: (
+            parser._python_property_definition(owner_type, member, context)
+        ),
+        class_identities=parser._python_module_class_identities,
+        dotted_module_file=lambda dotted: parser._resolve_module_to_file(
+            dotted, file_path, "python",
         ),
     )
     expression_evidence = crg_fast.python_receiver_walk(
-        root, module_env, callbacks, unreachable_positions, function_scopes,
+        root, module_env, callbacks, context, unreachable_positions, function_scopes,
         parser._MAX_AST_DEPTH, _PY_EXPR_RECEIVER_KEY, evidence,
     )
     for key, found in expression_evidence.items():
@@ -287,6 +332,9 @@ def collect_typed_call_targets(
         typed_bindings=lambda node: parser._typed_bindings_from_node(node, language),
         typed_call=typed_call,
     )
+    if language == "python":
+        # Python's typed parameters and typed bindings are read natively.
+        callbacks.native_python = True
     crg_fast.typed_call_walk(
         root, callbacks, parser._MAX_AST_DEPTH, class_types, function_types,
         call_types, block_types, _TYPED_BINDING_TYPES[language], import_map,
@@ -326,3 +374,177 @@ def extract_from_tree(
         enclosing_class, enclosing_func, import_map, defined_names, depth,
         go_receiver_bindings, parser._MAX_AST_DEPTH,
     )
+
+
+def _is_databricks_notebook(source: bytes) -> bool:
+    first_newline = source.find(b"\n")
+    first_line = source[:first_newline] if first_newline != -1 else source
+    return first_line.rstrip(b"\r") == b"# Databricks notebook source"
+
+
+def parse_python_rows(
+    parser: CodeParser, path, source: bytes, file_hash: str,
+) -> Optional[bytes]:
+    """``CodeParser.parse_bytes`` of a ``.py`` file as one ``rows`` blob.
+
+    Returns None when the file takes a path the native extraction does not
+    cover (a Databricks notebook export, no Python grammar); the caller
+    parses it the legacy way.
+    """
+    import json
+
+    import crg_fast
+
+    from .parser import (
+        _is_test_function,
+        normalize_file_path,
+    )
+
+    if _is_databricks_notebook(source):
+        return None
+    ts_parser = parser._get_parser("python")
+    if not ts_parser:
+        return None
+    tree = parser._python_tree(ts_parser, source)
+    root = tree.root_node
+    file_path = normalize_file_path(path)
+    test_file = parser._is_test_path(file_path)
+    import_map, defined_names = parser._collect_file_scope(root, "python", source, file_path)
+    crg_fast.python_ambiguous_method_scopes(root, import_map)
+    parser._expand_python_star_imports(root, file_path, import_map)
+    typed = parser._collect_typed_call_targets(
+        root, "python", file_path, import_map, defined_names,
+    )
+    evidence, property_edges = parser._collect_python_receiver_evidence(
+        root, file_path, source,
+    )
+    property_reads = [
+        (edge.source, edge.target, edge.line, json.dumps(edge.extra))
+        for edge in property_edges
+    ]
+
+    def imports(node) -> list[tuple[str, int, str]]:
+        found: list[EdgeInfo] = []
+        parser._extract_imports(node, "python", source, file_path, found)
+        return [(edge.target, edge.line, json.dumps(edge.extra)) for edge in found]
+
+    callbacks = SimpleNamespace(
+        resolve=lambda name: parser._resolve_call_target(
+            name, file_path, "python", import_map, defined_names,
+        ),
+        imports=imports,
+        reexport=parser._python_reexport_origin,
+        is_test=lambda name, decorators: _is_test_function(
+            name, file_path, decorators, repo_root=parser._repo_root,
+        ),
+        docstring=lambda node: parser._get_docstring_summary(node, "python"),
+    )
+    return crg_fast.python_extract_rows(
+        root, file_path, file_hash, source.count(b"\n") + 1, test_file,
+        import_map, defined_names, typed, evidence, property_reads,
+        python_static_passes(root, source)[0], callbacks, parser._MAX_AST_DEPTH,
+    )
+
+
+class RowsBlob:
+    """A worker's ``rows`` blob of one file, handed to the native store as is.
+
+    *path* is the path the rows were encoded under; the counts are those of
+    the node and edge rows.
+    """
+
+    __slots__ = ("blob", "path", "node_count", "edge_count")
+
+    def __init__(self, blob: bytes, path: str, node_count: int, edge_count: int) -> None:
+        self.blob = blob
+        self.path = path
+        self.node_count = node_count
+        self.edge_count = edge_count
+
+    def __getstate__(self) -> tuple[bytes, str, int, int]:
+        return (self.blob, self.path, self.node_count, self.edge_count)
+
+    def __setstate__(self, state: tuple[bytes, str, int, int]) -> None:
+        self.blob, self.path, self.node_count, self.edge_count = state
+
+    def infos(self) -> tuple[list, list]:
+        """The rows as ``NodeInfo`` and ``EdgeInfo`` lists."""
+        _, _, nodes, edges = rows_to_infos(self.blob)
+        return nodes, edges
+
+
+_JSTS_LANGUAGES = frozenset({"javascript", "typescript", "tsx"})
+
+
+def jsts_rows_blob(
+    parser: CodeParser, path: Path, source: bytes, file_hash: str, nodes: list, edges: list,
+) -> Optional[RowsBlob]:
+    """*nodes* and *edges* of the JS/TS file *path* encoded for the native store.
+
+    None unless the fast engine parsed the file natively, or when a value
+    cannot be encoded; the caller then hands the lists over as before.
+    """
+    from .parser import fast_engine_enabled
+
+    if not fast_engine_enabled() or type(nodes) is not list or type(edges) is not list:
+        return None
+    language = parser.detect_language(path, source)
+    if language not in _JSTS_LANGUAGES:
+        return None
+    ts_parser = parser._get_parser(language)
+    if ts_parser is None or type(ts_parser).__module__ != "crg_fast":
+        return None
+    import crg_fast
+
+    from .constants import normalize_file_path
+
+    try:
+        blob = crg_fast.file_rows_blob(normalize_file_path(path), nodes, edges, file_hash)
+    except (TypeError, ValueError):
+        return None
+    return rows_blob(blob) if blob is not None else None
+
+
+def rows_blob(blob: bytes) -> RowsBlob:
+    """*blob* with its path and row counts."""
+    import crg_fast
+
+    path, node_count, edge_count = crg_fast.rows_counts(blob)
+    return RowsBlob(blob, path, node_count, edge_count)
+
+
+def rows_to_infos(
+    blob: bytes, edge_kinds: frozenset[str] | None = None,
+) -> tuple[str, str, list, list]:
+    """Decode a ``rows`` blob back into ``NodeInfo`` and ``EdgeInfo`` lists.
+
+    With *edge_kinds*, only edges of those kinds are decoded.
+    """
+    import json
+
+    import crg_fast
+
+    from .parser import EdgeInfo, NodeInfo
+
+    path, file_hash, node_rows, edge_rows = crg_fast.decode_rows(blob)
+    nodes = [
+        NodeInfo(
+            kind=kind, name=name, file_path=file_path, line_start=line_start,
+            line_end=line_end, language=language, parent_name=parent_name,
+            params=params, return_type=return_type, modifiers=modifiers,
+            is_test=is_test, extra=json.loads(extra), identity_name=identity_name,
+        )
+        for (
+            kind, name, file_path, line_start, line_end, language, parent_name,
+            params, return_type, modifiers, is_test, extra, identity_name,
+        ) in node_rows
+    ]
+    edges = [
+        EdgeInfo(
+            kind=kind, source=source, target=target, file_path=file_path,
+            line=line, extra=json.loads(extra),
+        )
+        for kind, source, target, file_path, line, extra in edge_rows
+        if edge_kinds is None or kind in edge_kinds
+    ]
+    return path, file_hash, nodes, edges

@@ -15,7 +15,7 @@ from __future__ import annotations
 import pytest
 
 from code_review_graph import flows
-from code_review_graph.graph import FREE_PAGES_MIN, LEAN_DROPPED_EDGE_INDEXES, GraphStore
+from code_review_graph.graph import FREE_BYTES_MIN, LEAN_DROPPED_EDGE_INDEXES, GraphStore
 from code_review_graph.parser import EdgeInfo, NodeInfo
 
 
@@ -83,7 +83,8 @@ def test_freed_pages_go_back_to_the_disk(tmp_path, fast):
     with GraphStore(db) as store:
         _churn(store)
         free = int(store._conn.execute("PRAGMA freelist_count").fetchone()[0])
-        assert free >= FREE_PAGES_MIN
+        page_size = int(store._conn.execute("PRAGMA page_size").fetchone()[0])
+        assert free * page_size >= FREE_BYTES_MIN
         size = db.stat().st_size + (tmp_path / "graph.db-wal").stat().st_size
         assert store.trim_free_pages() == free
         assert int(store._conn.execute("PRAGMA freelist_count").fetchone()[0]) == 0

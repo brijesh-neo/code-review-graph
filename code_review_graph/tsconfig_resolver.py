@@ -39,6 +39,9 @@ class TsconfigResolver:
 
     def __init__(self) -> None:
         self._cache: dict[str, Optional[dict]] = {}
+        # The answer per importer directory as spelled, which skips the
+        # ``resolve()`` of that directory on every import after the first.
+        self._file_dir_cache: dict[str, Optional[dict]] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -102,7 +105,15 @@ class TsconfigResolver:
 
     def _load_tsconfig_for_file(self, file_path: str) -> Optional[dict]:
         """Find and load tsconfig.json for the given file."""
-        start_dir = Path(file_path).parent.resolve()
+        raw_dir = os.path.dirname(file_path)
+        if raw_dir in self._file_dir_cache:
+            return self._file_dir_cache[raw_dir]
+        result = self._find_tsconfig(Path(file_path).parent.resolve())
+        self._file_dir_cache[raw_dir] = result
+        return result
+
+    def _find_tsconfig(self, start_dir: Path) -> Optional[dict]:
+        """The config of the nearest directory at or above *start_dir* that has one."""
         current = start_dir
         visited: list[str] = []
 

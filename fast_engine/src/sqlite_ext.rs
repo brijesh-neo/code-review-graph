@@ -66,8 +66,14 @@ unsafe extern "C" fn crg_run(
         match job(db) {
             Ok(value) => ffi::sqlite3_result_int64(ctx, value),
             Err(message) => {
+                // Keep the failing statement's code, so Python raises the same
+                // exception class (a constraint is IntegrityError) as its own write.
+                let code = ffi::sqlite3_extended_errcode(db);
                 let bytes = message.as_bytes();
                 ffi::sqlite3_result_error(ctx, bytes.as_ptr().cast(), bytes.len() as c_int);
+                if !matches!(code & 0xff, ffi::SQLITE_OK | ffi::SQLITE_ROW | ffi::SQLITE_DONE) {
+                    ffi::sqlite3_result_error_code(ctx, code);
+                }
             }
         }
     }
@@ -134,6 +140,19 @@ impl Stmt {
         let rc = unsafe {
             ffi::sqlite3_bind_text(self.raw, index, value.as_ptr().cast(), value.len() as c_int,
                                    ffi::SQLITE_TRANSIENT())
+        };
+        self.check(rc)
+    }
+
+    /// Binds *value* without a copy (SQLITE_STATIC).
+    ///
+    /// # Safety
+    /// The bytes must stay alive and unchanged until the statement is next
+    /// stepped and reset, and every such parameter rebound before a later step.
+    pub unsafe fn bind_text_static(&self, index: c_int, value: &str) -> Result<(), String> {
+        let rc = unsafe {
+            ffi::sqlite3_bind_text(self.raw, index, value.as_ptr().cast(), value.len() as c_int,
+                                   ffi::SQLITE_STATIC())
         };
         self.check(rc)
     }

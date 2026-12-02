@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Callable, Optional
 
-from .workspace_resolver import WorkspaceResolver
+from .workspace_resolver import WorkspaceResolver, package_json_dirs
 
 _DEPENDENCY_SECTIONS = (
     "dependencies",
@@ -25,13 +25,6 @@ _DEPENDENCY_SECTIONS = (
 # Generated dependency trees can contain thousands of manifests and duplicate
 # package names. npm aliases are useful to the graph only when they point at
 # source that is intentionally part of the repository.
-_SKIPPED_DIRECTORIES = {
-    ".git",
-    ".hg",
-    ".svn",
-    ".venv",
-    "node_modules",
-}
 
 
 class NpmAliasResolver:
@@ -61,6 +54,9 @@ class NpmAliasResolver:
         self._path_is_indexed = path_is_indexed
         self._manifest_cache: dict[Path, Optional[dict]] = {}
         self._alias_cache: dict[Path, dict[str, str]] = {}
+        # The same answers per importer directory as spelled, which skips the
+        # ``resolve()`` of that directory on every import after the first.
+        self._file_dir_cache: dict[str, dict[str, str]] = {}
         self._package_roots: Optional[dict[str, list[Path]]] = None
 
     def governs(self, import_str: str, file_path: str) -> bool:
@@ -133,6 +129,9 @@ class NpmAliasResolver:
         ordinary dependency there hides an ``npm:`` alias of the same name
         further up, and the import stays external.
         """
+        raw_dir = os.path.dirname(file_path)
+        if raw_dir in self._file_dir_cache:
+            return self._file_dir_cache[raw_dir]
         try:
             start = Path(file_path).parent.resolve()
         except (OSError, ValueError, RuntimeError):
@@ -140,6 +139,7 @@ class NpmAliasResolver:
 
         cache_key = start
         if cache_key in self._alias_cache:
+            self._file_dir_cache[raw_dir] = self._alias_cache[cache_key]
             return self._alias_cache[cache_key]
 
         declared: dict[str, str] = {}
@@ -173,7 +173,17 @@ class NpmAliasResolver:
             if specification.startswith("npm:")
         }
         self._alias_cache[cache_key] = aliases
+        self._file_dir_cache[raw_dir] = aliases
         return aliases
+
+    def local_package_roots(self) -> dict[str, list[Path]]:
+        """The local package index, for :meth:`seed_local_package_roots` elsewhere."""
+        return self._local_package_roots()
+
+    def seed_local_package_roots(self, roots: dict[str, list[Path]]) -> None:
+        """Take the index another resolver of the same repository built."""
+        if self._package_roots is None:
+            self._package_roots = roots
 
     def _local_package_roots(self) -> dict[str, list[Path]]:
         """Index local package names without following generated/symlinked trees."""
@@ -186,16 +196,7 @@ class NpmAliasResolver:
             self._package_roots = roots
             return roots
 
-        for directory, directory_names, file_names in os.walk(
-            scan_root, topdown=True, followlinks=False,
-        ):
-            directory_names[:] = [
-                name for name in directory_names
-                if name not in _SKIPPED_DIRECTORIES and not name.startswith(".")
-            ]
-            if "package.json" not in file_names:
-                continue
-            current = Path(directory)
+        for current in package_json_dirs(scan_root):
             # A copy under an ignored tree (``dist/``, ``vendor/``, a
             # ``.code-review-graphignore`` entry) is not a package the graph
             # holds: it would make the real one look ambiguous, or be picked

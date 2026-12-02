@@ -75,6 +75,7 @@ impl Value {
     }
 
     /// Python truthiness.
+    #[allow(dead_code)]
     pub fn truthy(&self) -> bool {
         match self {
             Value::Null => false,

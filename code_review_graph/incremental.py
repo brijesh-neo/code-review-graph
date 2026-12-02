@@ -21,7 +21,7 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache, partial, wraps
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, NamedTuple, Optional
@@ -79,6 +79,9 @@ _MCP_STDIO_ACTIVE = False
 # both cases and avoids rebuilding CodeParser (including its grammar probes and
 # parser caches) for every file in a parallel build.
 _PARSE_WORKER_STATE = threading.local()
+# What every parse worker of this build would otherwise compute alike at its
+# start (see ``CodeParser.worker_setup``). The pool initializer sets it.
+_SHARED_WORKER_SETUP: dict[str, Any] = {}
 # Chunks in flight per worker when parse workers share module caches. One
 # keeps each chunk's cache entries as fresh as possible; a feeder thread sends
 # the next chunk the moment one returns, so workers do not wait for it.
@@ -167,6 +170,169 @@ def _make_executor(max_workers: int):
         initargs=(parser_probe_results(),),
     )
 
+
+def _seed_probe_results_when_ready(queue: Any, timeout: float) -> None:
+    """Worker initializer: take the parent's probe results once it has them.
+
+    The worker imports its modules while the parent still probes grammars.
+    Without results in time it seeds nothing and probes what it needs itself.
+    The parent's worker setup (see ``CodeParser.worker_setup``) comes along.
+    """
+    import queue as queue_mod
+
+    from .parser import seed_parser_probe_results
+
+    try:
+        results, setup = queue.get(timeout=timeout)
+    except (queue_mod.Empty, OSError, EOFError, ValueError):
+        return
+    seed_parser_probe_results(results)
+    _SHARED_WORKER_SETUP.clear()
+    _SHARED_WORKER_SETUP.update(setup or {})
+
+
+def _shared_worker_setup(parser: Any, rel_paths: list[str]) -> dict[str, Any]:
+    """``worker_setup`` of a fresh parser like the workers', or ``{}``."""
+    root = getattr(parser, "_repo_root", None)
+    if root is None:
+        return {}
+    try:
+        return dict(_get_code_parser_cls()(root).worker_setup(rel_paths))
+    except Exception as exc:  # noqa: BLE001 - each worker computes its own instead
+        logger.debug("No shared worker setup: %s", exc)
+        return {}
+
+
+def _new_worker_parser(repo_root_str: str) -> Any:
+    """A parse worker's parser, seeded with the parent's setup for this repository."""
+    parser = _get_code_parser_cls()(Path(repo_root_str))
+    if _SHARED_WORKER_SETUP:
+        parser.seed_worker_setup(_SHARED_WORKER_SETUP)
+    return parser
+
+
+class _StartedPool:
+    """A process pool whose workers start before the files to parse are known.
+
+    Each worker waits in its initializer for the probe results and the shared
+    setup (see :func:`_seed_probe_results_when_ready`), so it can import its
+    modules while the parent still collects the files. :func:`_probed_executor`
+    takes the pool over; a pool nobody took is stopped with :meth:`discard`.
+    """
+
+    def __init__(self, max_workers: int, workers: int) -> None:
+        import multiprocessing
+
+        from .parser import _parser_load_timeout_seconds
+
+        context = multiprocessing.get_context()
+        self.max_workers = max_workers
+        self.queue = context.Queue()
+        # Every probe this run may start one after another, plus spare time.
+        timeout = 2 * _parser_load_timeout_seconds() + 60.0
+        self.executor = concurrent.futures.ProcessPoolExecutor(
+            max_workers=max_workers,
+            mp_context=context,
+            initializer=_seed_probe_results_when_ready,
+            initargs=(self.queue, timeout),
+        )
+        try:
+            # A pool starts a process per submitted task until it is full.
+            for _ in range(workers):
+                self.executor.submit(int)
+        except BaseException:
+            self.discard()
+            raise
+
+    def seed(self, results: Any, setup: dict[str, Any]) -> None:
+        """Hand every worker the probe results and the shared setup."""
+        for _ in range(self.max_workers):
+            self.queue.put((results, setup))
+
+    def close_queue(self) -> None:
+        # The workers are gone; copies no worker took need not reach the pipe.
+        self.queue.cancel_join_thread()
+        self.queue.close()
+
+    def discard(self) -> None:
+        """Stop a pool that will parse nothing, without waiting for its workers."""
+        try:
+            for process in list(getattr(self.executor, "_processes", {}).values()):
+                process.terminate()
+            self.executor.shutdown(wait=False, cancel_futures=True)
+        finally:
+            self.close_queue()
+
+
+# A build starts its parse workers while it checks the files when the
+# inventory holds at least this many paths, so they are ready sooner.
+_EARLY_POOL_MIN_CANDIDATES = 64
+
+
+def _early_pool(box: list[_StartedPool], candidates: list[str]) -> None:
+    """Start the parse pool into *box* if the parallel parse will likely run."""
+    if (
+        len(candidates) < _EARLY_POOL_MIN_CANDIDATES
+        or os.environ.get("CRG_SERIAL_PARSE", "") == "1"
+        or _select_executor_kind() != "process"
+    ):
+        return
+    box.append(_StartedPool(_MAX_PARSE_WORKERS, _MAX_PARSE_WORKERS))
+
+
+@contextmanager
+def _probed_executor(
+    parser: Any,
+    rel_paths: list[str],
+    max_workers: int,
+    started: _StartedPool | None = None,
+) -> Iterator[concurrent.futures.Executor]:
+    """Probe the grammars *rel_paths* need, then hand out the parse executor.
+
+    Process workers start before the probe and take its results through a
+    queue, so the probe runs while they start up. *started* is a pool whose
+    workers are already starting; this takes it over.
+    """
+    if _select_executor_kind() == "thread" or not rel_paths:
+        if started is not None:
+            started.discard()
+        _prewarm_parser_probes(parser, rel_paths)
+        with _make_executor(max_workers) as executor:
+            yield executor
+        return
+    from .parser import parser_probe_results
+
+    pool = started or _StartedPool(max_workers, min(max_workers, len(rel_paths)))
+    try:
+        with pool.executor as executor:
+            # The probe waits on its own child process while this thread
+            # works out the setup the workers share.
+            failure: list[BaseException] = []
+
+            def probe() -> None:
+                try:
+                    _prewarm_parser_probes(parser, rel_paths)
+                except BaseException as exc:  # re-raised below
+                    failure.append(exc)
+
+            prober = threading.Thread(target=probe, name="crg-grammar-probe", daemon=True)
+            prober.start()
+            setup: dict[str, Any] = {}
+            try:
+                # While the workers start: what each would compute alike.
+                setup = _shared_worker_setup(parser, rel_paths)
+            finally:
+                prober.join()
+                pool.seed(parser_probe_results(), setup)
+            if failure:
+                raise failure[0]
+            yield executor
+            # Every result is in: the idle workers exit in the background
+            # instead of holding up the store (the exit joins them).
+            executor.shutdown(wait=False)
+    finally:
+        pool.close_queue()
+
 logger = logging.getLogger(__name__)
 
 # How many files a complete graph of this repository holds. Parseable files can
@@ -185,6 +351,24 @@ _CSHARP_PENDING_METADATA_KEY = "csharp_identity_pending_files"
 NESTED_SCOPE_IDENTITY_VERSION = "1"
 _NESTED_SCOPE_METADATA_KEY = "nested_scope_identity_version"
 _NESTED_SCOPE_PENDING_KEY = "nested_scope_identity_pending_files"
+# Which extraction engine wrote the graph. The native engine's rows may differ
+# from the legacy parser's (they gain edges, never lose any), so a graph is
+# rebuilt once when the engine that runs is not the one that built it. A graph
+# without the key was built by the legacy engine. Set the native version when
+# its output first differs from the legacy one, and bump it when it changes;
+# None means the native engine stores the legacy graph.
+FAST_EXTRACTION_VERSION: str | None = None
+_EXTRACTION_ENGINE_KEY = "extraction_engine"
+_LEGACY_EXTRACTION_ENGINE = "legacy"
+
+
+def _running_extraction_engine() -> str:
+    """The engine this process extracts with, as stored under the key."""
+    from .parser import fast_engine_enabled
+
+    if FAST_EXTRACTION_VERSION is not None and fast_engine_enabled():
+        return f"fast:{FAST_EXTRACTION_VERSION}"
+    return _LEGACY_EXTRACTION_ENGINE
 # Python, C++ and Julia keep their own nested spellings; Ruby already took the
 # chain (#1087) and C# has its own gate above.
 _NESTED_SCOPE_UNCHANGED_LANGUAGES = ("python", "cpp", "julia", "ruby", "csharp")
@@ -2231,21 +2415,8 @@ def _keep_candidate(
     parser: CodeParser,
 ) -> bool:
     """Return whether one inventory path is a file the graph should hold."""
-    if _should_ignore(rel_path, ignore_patterns):
-        return False
-    # Skip paths that would exceed OS filename limits (macOS: 255 bytes
-    # per component, ~1024 total; Windows: 260 total).
-    try:
-        # ``os.fsdecode`` preserves undecodable POSIX filename bytes as
-        # surrogate escapes. Graph paths are stored as UTF-8, so reject
-        # those before the component-length checks call ``encode()``.
-        rel_path.encode("utf-8")
-        full_path = repo_root / rel_path
-    except (OSError, UnicodeEncodeError, ValueError):
-        logger.debug("Skipping path that cannot be represented safely")
-        return False
-    if len(str(full_path)) > 1000 or any(len(p.encode()) > 255 for p in full_path.parts):
-        logger.debug("Skipping overlong path: %s", rel_path[:120])
+    full_path = _candidate_path(repo_root, rel_path, ignore_patterns)
+    if full_path is None:
         return False
     if not full_path.is_file():
         return False
@@ -2256,6 +2427,85 @@ def _keep_candidate(
     if _is_binary(full_path):
         return False
     return True
+
+
+def _candidate_path(repo_root: Path, rel_path: str, ignore_patterns: list[str]) -> Path | None:
+    """The path of one inventory entry, or ``None`` when its name alone rules it out."""
+    if _should_ignore(rel_path, ignore_patterns):
+        return None
+    # Skip paths that would exceed OS filename limits (macOS: 255 bytes
+    # per component, ~1024 total; Windows: 260 total).
+    try:
+        # ``os.fsdecode`` preserves undecodable POSIX filename bytes as
+        # surrogate escapes. Graph paths are stored as UTF-8, so reject
+        # those before the component-length checks call ``encode()``.
+        rel_path.encode("utf-8")
+        full_path = repo_root / rel_path
+    except (OSError, UnicodeEncodeError, ValueError):
+        logger.debug("Skipping path that cannot be represented safely")
+        return None
+    text = str(full_path)
+    # No part is longer than the whole path, so a short path needs no split.
+    if len(text) > 1000 or (
+        len(text.encode()) > 255 and any(len(p.encode()) > 255 for p in full_path.parts)
+    ):
+        logger.debug("Skipping overlong path: %s", rel_path[:120])
+        return None
+    return full_path
+
+
+def _native_regular_text_files() -> Any:
+    """The native engine's threaded file check, or ``None`` when it is off."""
+    from .parser import fast_engine_enabled
+
+    if not fast_engine_enabled():
+        return None
+    try:
+        import crg_fast
+    except ImportError:
+        return None
+    return getattr(crg_fast, "regular_text_files", None)
+
+
+def _keep_candidates(
+    repo_root: Path,
+    candidates: list[str],
+    ignore_patterns: list[str],
+    parser: CodeParser,
+) -> list[str]:
+    """The inventory paths :func:`_keep_candidate` keeps, in the same order.
+
+    With the native engine the disk checks (regular file, not a link, no NUL
+    in the head) run on several threads. A path without a suffix is only
+    given to ``detect_language`` once it passed them, since naming its
+    language reads its shebang, as it did after the same checks before.
+    """
+    check = _native_regular_text_files()
+    if check is None or len(candidates) < _NATIVE_DISCOVERY_MIN:
+        return [
+            rel_path
+            for rel_path in candidates
+            if _keep_candidate(repo_root, rel_path, ignore_patterns, parser)
+        ]
+    staged: list[tuple[str, Path]] = []
+    for rel_path in candidates:
+        full_path = _candidate_path(repo_root, rel_path, ignore_patterns)
+        if full_path is None:
+            continue
+        if full_path.suffix and parser.detect_language(full_path) is None:
+            continue
+        staged.append((rel_path, full_path))
+    keeps = check([str(full_path) for _, full_path in staged], _NATIVE_DISCOVERY_THREADS)
+    return [
+        rel_path
+        for (rel_path, full_path), keep in zip(staged, keeps)
+        if keep and (full_path.suffix or parser.detect_language(full_path) is not None)
+    ]
+
+
+# Below this many paths the threads cost more than they save.
+_NATIVE_DISCOVERY_MIN = 64
+_NATIVE_DISCOVERY_THREADS = min(8, os.cpu_count() or 1)
 
 
 _reported_links: set[tuple[str, str]] = set()
@@ -2521,18 +2771,38 @@ def _collect_files(
     repo_root: Path,
     recurse_submodules: bool | None = None,
     follow_symlinks: bool | None = None,
+    on_inventory: Callable[[list[str]], None] | None = None,
 ) -> tuple[list[str], list[str], dict[str, str]]:
     """Return ``(files, followed, outside)``: the inventory, the part of it
     that is there only because a symlinked folder was followed, and the
-    followed folders outside the repository (real path to in-repo path)."""
-    ignore_patterns = _load_ignore_patterns(repo_root)
-    parser = _get_code_parser_cls()(repo_root)
-    candidates = _inventory_candidates(repo_root, recurse_submodules)
-    files = [
-        rel_path
-        for rel_path in candidates
-        if _keep_candidate(repo_root, rel_path, ignore_patterns, parser)
-    ]
+    followed folders outside the repository (real path to in-repo path).
+
+    *on_inventory* sees the unfiltered paths before they are checked.
+    """
+    # Git lists the files while the ignore rules load: it waits on its own
+    # processes, without the GIL.
+    listed: list[list[str]] = []
+    failed: list[BaseException] = []
+
+    def list_inventory() -> None:
+        try:
+            listed.append(_inventory_candidates(repo_root, recurse_submodules))
+        except BaseException as exc:  # re-raised below
+            failed.append(exc)
+
+    lister = threading.Thread(target=list_inventory, name="crg-inventory", daemon=True)
+    lister.start()
+    try:
+        ignore_patterns = _load_ignore_patterns(repo_root)
+        parser = _get_code_parser_cls()(repo_root)
+    finally:
+        lister.join()
+    if failed:
+        raise failed[0]
+    candidates = listed[0]
+    if on_inventory is not None:
+        on_inventory(candidates)
+    files = _keep_candidates(repo_root, candidates, ignore_patterns, parser)
     if not follow_symlinks_enabled(follow_symlinks):
         return files, [], {}
     followed, tree = _followed_extra_files(repo_root, candidates, ignore_patterns, parser)
@@ -2952,8 +3222,10 @@ def _prewarm_parser_probes(parser: Any, rel_paths: list[str]) -> None:
             continue
         if lang == "notebook":
             grammars.add("python")
-        elif lang in ("vue", "svelte"):
-            grammars.update(("javascript", "typescript", "html"))
+        elif lang == "vue":
+            grammars.update(("vue", "javascript", "typescript", "html"))
+        elif lang == "svelte":
+            grammars.update(("svelte", "javascript", "typescript", "html"))
         elif lang == "blade":
             grammars.update(("php", "html"))
         elif lang == "c" and suffix == ".h":
@@ -3120,15 +3392,17 @@ def find_dependents(
 
 
 def _parse_single_file(
-    args: tuple[str, ...],
-) -> tuple[str, list, list, str | None, str]:
+    args: tuple[str, ...], blobs: bool = False,
+) -> tuple[str, Any, Any, str | None, str]:
     """Parse one file in a process- or thread-pool worker.
 
     *args* is ``(rel_path, repo_root)``, optionally followed by the directory
     and fingerprint a build saves comparison summaries under (see
     :func:`_save_build_summary`).
 
-    Returns ``(rel_path, nodes, edges, error_or_none, file_hash)``.
+    Returns ``(rel_path, nodes, edges, error_or_none, file_hash)``. With
+    *blobs*, a file the native extractor parsed comes back as
+    ``(rel_path, RowsBlob, None, None, file_hash)`` for the native store.
     Must be a module-level function so ``ProcessPoolExecutor`` can
     serialise it across processes.
     """
@@ -3142,7 +3416,7 @@ def _parse_single_file(
         parser = getattr(_PARSE_WORKER_STATE, "parser", None)
         parser_repo_root = getattr(_PARSE_WORKER_STATE, "repo_root", None)
         if parser is None or parser_repo_root != repo_root_str:
-            parser = _get_code_parser_cls()(Path(repo_root_str))
+            parser = _new_worker_parser(repo_root_str)
             _PARSE_WORKER_STATE.parser = parser
             _PARSE_WORKER_STATE.repo_root = repo_root_str
             if summary_dir is not None and fingerprint is not None:
@@ -3153,14 +3427,93 @@ def _parse_single_file(
                 from .parser import use_parser_probe_record
 
                 use_parser_probe_record(Path(summary_dir).parent / _PARSER_PROBE_RECORD_NAME)
-        nodes, edges = parser.parse_bytes(abs_path, raw)
+        blob = _python_rows_blob(parser, abs_path, raw, fhash)
+        rows = None
+        if blob is not None:
+            from .fast_parser import rows_blob, rows_to_infos
+
+            if blobs:
+                rows = rows_blob(blob)
+            if rows is None:
+                _, _, nodes, edges = rows_to_infos(blob)
+            elif summary_dir is not None:
+                # The build summary reads only the importer-visible edges.
+                _, _, nodes, edges = rows_to_infos(blob, _IMPORTER_VISIBLE_EDGE_KINDS)
+        else:
+            nodes, edges = parser.parse_bytes(abs_path, raw)
         if summary_dir is not None:
             _save_build_summary(
                 parser, abs_path, raw, fhash, Path(summary_dir), fingerprint, nodes, edges,
             )
+        if rows is None and blobs:
+            rows = _jsts_rows(parser, abs_path, raw, fhash, nodes, edges)
+        if rows is not None:
+            return (rel_path, rows, None, None, fhash)
         return (rel_path, nodes, edges, None, fhash)
     except Exception as e:
         return (rel_path, [], [], str(e), "")
+
+
+_JSTS_SUFFIXES = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"})
+
+
+def _jsts_rows(
+    parser: Any, abs_path: Path, raw: bytes, fhash: str, nodes: list, edges: list,
+) -> Any:
+    """A JS/TS file's parsed rows as a ``RowsBlob`` for the native store, or None.
+
+    The worker encodes the rows itself, so the main process neither unpickles
+    ``NodeInfo`` objects nor converts them before the native store reads them.
+    Only under ``CRG_FAST_ENGINE`` with a native JS/TS grammar; the blob holds
+    exactly the rows ``parse_bytes`` returned.
+    """
+    if abs_path.suffix not in _JSTS_SUFFIXES:
+        return None
+    from .fast_parser import jsts_rows_blob
+
+    return jsts_rows_blob(parser, abs_path, raw, fhash, nodes, edges)
+
+
+def _python_rows_blob(parser: Any, abs_path: Path, raw: bytes, fhash: str) -> bytes | None:
+    """The native ``rows`` blob of a ``.py`` file, or None to parse it the legacy way.
+
+    Only under ``CRG_FAST_ENGINE`` with ``crg_fast`` installed; the blob holds
+    exactly the rows ``parse_bytes`` returns for the same bytes.
+    """
+    if not abs_path.name.endswith(".py"):
+        return None
+    from .fast_parser import is_fast_parser, parse_python_rows
+    from .parser import CodeParser as _CodeParser
+
+    if (
+        not isinstance(parser, _CodeParser)
+        or not is_fast_parser(parser)
+        or parser.detect_language(abs_path, raw) != "python"
+    ):
+        return None
+
+    return parse_python_rows(parser, abs_path, raw, fhash)
+
+
+def parse_single_file_rows(args: tuple[str, ...]) -> tuple[str, str, bytes | None, str | None]:
+    """Parse one ``.py`` file in a worker and return ``(rel_path, hash, blob, error)``.
+
+    *blob* is the ``rows`` encoding of the file (see ``fast_engine/src/rows.rs``)
+    for the native store; it is None when the file needs the legacy parser.
+    """
+    rel_path, repo_root_str = args[0], args[1]
+    abs_path = Path(repo_root_str) / rel_path
+    try:
+        raw = abs_path.read_bytes()
+        fhash = hashlib.sha256(raw).hexdigest()
+        parser = getattr(_PARSE_WORKER_STATE, "parser", None)
+        if parser is None or getattr(_PARSE_WORKER_STATE, "repo_root", None) != repo_root_str:
+            parser = _new_worker_parser(repo_root_str)
+            _PARSE_WORKER_STATE.parser = parser
+            _PARSE_WORKER_STATE.repo_root = repo_root_str
+        return (rel_path, fhash, _python_rows_blob(parser, abs_path, raw, fhash), None)
+    except Exception as e:
+        return (rel_path, "", None, str(e))
 
 
 def _save_build_summary(
@@ -3189,6 +3542,7 @@ def _save_build_summary(
 def _parse_chunk_sharing_caches(
     args_chunk: list[tuple[str, ...]],
     seed: list,
+    blobs: bool = False,
 ) -> tuple[list, int, list]:
     """Parse *args_chunk* in a process worker that shares its module caches.
 
@@ -3202,7 +3556,10 @@ def _parse_chunk_sharing_caches(
     if shared is None:
         shared = _PARSE_WORKER_STATE.shared_cache_keys = set()
     seed_python_module_caches(seed, shared)
-    results = [_parse_single_file(args) for args in args_chunk]
+    if blobs:
+        results = [_parse_single_file(args, blobs=True) for args in args_chunk]
+    else:
+        results = [_parse_single_file(args) for args in args_chunk]
     return results, os.getpid(), python_module_cache_entries(shared)
 
 
@@ -3249,7 +3606,8 @@ def _parse_sharing_caches(
     args_list: list[tuple[str, ...]],
     chunksize: int,
     workers: int,
-) -> Iterator[tuple[str, list, list, str | None, str]]:
+    blobs: bool = False,
+) -> Iterator[tuple[str, Any, Any, str | None, str]]:
     """``executor.map(_parse_single_file, args_list)`` that shares module caches.
 
     Each process worker would otherwise read and summarise the same imported
@@ -3286,6 +3644,7 @@ def _parse_sharing_caches(
                         chunk_index = order[next_chunk]
                         future = executor.submit(
                             _parse_chunk_sharing_caches, chunks[chunk_index], log[start:],
+                            blobs,
                         )
                         in_flight[future] = len(log)
                         futures[chunk_index] = future
@@ -3331,12 +3690,19 @@ def _parse_results(
     executor: concurrent.futures.Executor,
     args_list: list[tuple[str, ...]],
     chunksize: int,
-) -> Iterator[tuple[str, list, list, str | None, str]]:
-    """Parse *args_list* on *executor*, sharing module caches under the fast engine."""
+    blobs: bool = False,
+) -> Iterator[tuple[str, Any, Any, str | None, str]]:
+    """Parse *args_list* on *executor*, sharing module caches under the fast engine.
+
+    With *blobs*, natively parsed files come back as a ``RowsBlob`` (see
+    :func:`_parse_single_file`).
+    """
     from .parser import fast_engine_enabled
 
     if fast_engine_enabled() and isinstance(executor, concurrent.futures.ProcessPoolExecutor):
-        return _parse_sharing_caches(executor, args_list, chunksize, _MAX_PARSE_WORKERS)
+        return _parse_sharing_caches(
+            executor, args_list, chunksize, _MAX_PARSE_WORKERS, blobs,
+        )
     return executor.map(_parse_single_file, args_list, chunksize=chunksize)
 
 
@@ -3388,11 +3754,34 @@ def full_build(
             under paths inside the repository. When *None*, falls back to the
             ``CRG_FOLLOW_SYMLINKS`` env var. Default: off.
     """
+    started: list[_StartedPool] = []
+    try:
+        return _full_build(
+            repo_root, store, recurse_submodules, enrich, follow_symlinks,
+            defer_target_refresh, started,
+        )
+    finally:
+        # A pool started early that the parse did not take.
+        for pool in started:
+            pool.discard()
+
+
+def _full_build(
+    repo_root: Path,
+    store: GraphStore,
+    recurse_submodules: bool | None,
+    enrich: bool | None,
+    follow_symlinks: bool | None,
+    defer_target_refresh: bool,
+    started: list[_StartedPool],
+) -> dict:
+    """:func:`full_build`; *started* receives a parse pool started early."""
     repo_root = _canonical_repo_root(repo_root)
     store.bind_repo_root(repo_root)
     parser = _get_code_parser_cls()(repo_root)
     files, followed, followed_dirs = _collect_files(
         repo_root, recurse_submodules, follow_symlinks,
+        on_inventory=partial(_early_pool, started),
     )
     stale_files = _reconcile_stale_files(repo_root, store, files)
     # Recorded before parsing: a record ahead of the graph is harmless, one
@@ -3486,11 +3875,14 @@ def full_build(
             # thread for MCP stdio to avoid pipe-handle inheritance deadlocks and
             # orphan workers (issues #46, #136, PR #615). Override via
             # CRG_PARSE_EXECUTOR env.
-            _prewarm_parser_probes(parser, files)
             args_list = [(rel_path, str(repo_root), *summary_args) for rel_path in files]
-            with _make_executor(_MAX_PARSE_WORKERS) as executor:
+            pool = started.pop() if started else None
+            with _probed_executor(parser, files, _MAX_PARSE_WORKERS, pool) as executor:
+                # Rows the native extractor wrote go to the native store as
+                # they came from the worker, without NodeInfo objects here.
+                blobs = store.takes_rows_blobs() and not followed_dirs
                 for i, (rel_path, nodes, edges, error, fhash) in enumerate(
-                    _parse_results(executor, args_list, 4),
+                    _parse_results(executor, args_list, 4, blobs),
                     1,
                 ):
                     if error:
@@ -3500,12 +3892,17 @@ def full_build(
                             cpp_errors.add(str(rel_path))
                         continue
                     full_path = repo_root / rel_path
-                    _relink_edges(edges, repo_root, followed_dirs)
-                    pending.append((str(full_path), nodes, edges, fhash))
+                    if edges is None:
+                        pending.append((str(full_path), nodes, [], fhash))
+                        total_nodes += nodes.node_count
+                        total_edges += nodes.edge_count
+                    else:
+                        _relink_edges(edges, repo_root, followed_dirs)
+                        pending.append((str(full_path), nodes, edges, fhash))
+                        total_nodes += len(nodes)
+                        total_edges += len(edges)
                     if len(pending) >= STORE_BATCH_FILES:
                         flush()
-                    total_nodes += len(nodes)
-                    total_edges += len(edges)
                     if i % 200 == 0 or i == file_count:
                         logger.info("Progress: %d/%d files parsed", i, file_count)
 
@@ -3525,6 +3922,7 @@ def full_build(
     # A failed file holds no rows, so nothing of the old nested scope remains.
     store.set_metadata(_NESTED_SCOPE_METADATA_KEY, NESTED_SCOPE_IDENTITY_VERSION)
     store.set_metadata(_NESTED_SCOPE_PENDING_KEY, "[]")
+    store.set_metadata(_EXTRACTION_ENGINE_KEY, _running_extraction_engine())
     # Record the attempted C# format and retry only failed files. Holding the
     # entire version gate open for one bad file repeats a full build (#944).
     store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
@@ -4510,8 +4908,17 @@ def incremental_update(
         and store.get_metadata(_CPP_IDENTITY_METADATA_KEY) != CPP_IDENTITY_VERSION
         and store.has_nodes_for_language("cpp")
     )
-    if moved_from or cpp_rebuild:
-        if moved_from:
+    engine_rebuild = not moved_from and not cpp_rebuild and (
+        (store.get_metadata(_EXTRACTION_ENGINE_KEY) or _LEGACY_EXTRACTION_ENGINE)
+        != _running_extraction_engine()
+        and store.has_nodes()
+    )
+    if moved_from or cpp_rebuild or engine_rebuild:
+        if engine_rebuild:
+            logger.info(
+                "The graph was built by another extraction engine; rebuilding it once",
+            )
+        elif moved_from:
             # Copied from another checkout: ``extra`` JSON still names its root,
             # so an incremental pass would keep edges resolved against that tree.
             logger.info(
@@ -4945,9 +5352,8 @@ def incremental_update(
                 total_edges += len(edges)
         else:
             # See full-build comment above for executor kind rationale.
-            _prewarm_parser_probes(parser, to_parse)
             args_list: list[tuple[str, ...]] = [(rel_path, str(repo_root)) for rel_path in to_parse]
-            with _make_executor(_MAX_PARSE_WORKERS) as executor:
+            with _probed_executor(parser, to_parse, _MAX_PARSE_WORKERS) as executor:
                 for rel_path, nodes, edges, error, fhash in _parse_results(
                     executor, args_list, 20,
                 ):

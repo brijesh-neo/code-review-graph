@@ -192,6 +192,25 @@ class WorkspaceResolver:
     # Workspace discovery
     # ------------------------------------------------------------------
 
+    def root_workspace(self) -> Optional[tuple[str, Optional[_Workspace]]]:
+        """``(key, workspace)`` the repository root resolves to, for another resolver.
+
+        A parse worker seeds it with :meth:`seed_root_workspace` instead of
+        reading every member manifest again. None without a repository root.
+        """
+        if self._repo_root is None:
+            return None
+        self._find_workspace(self._repo_root)
+        key = str(self._repo_root)
+        if key not in self._dir_cache:
+            return None
+        return key, self._dir_cache[key]
+
+    def seed_root_workspace(self, key: str, workspace: Optional[_Workspace]) -> None:
+        """Take :meth:`root_workspace` from a resolver of the same repository."""
+        if self._repo_root is not None and key == str(self._repo_root):
+            self._dir_cache.setdefault(key, workspace)
+
     def _workspace_for(self, raw_dir: str) -> Optional[_Workspace]:
         """The workspace enclosing *raw_dir*, cached on the unresolved spelling."""
         if raw_dir not in self._raw_dir_cache:
@@ -495,15 +514,33 @@ def _walk_globstar(root: Path, pattern: str) -> list[Path]:
     if not start.is_dir():
         return []
 
-    matches: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(start):
+    return [
+        directory for directory in package_json_dirs(start)
+        if _glob_match(directory.relative_to(root).as_posix(), pattern)
+    ]
+
+
+def package_json_dirs(top: Path) -> list[Path]:
+    """Folders under *top* holding a ``package.json``, in ``os.walk`` order.
+
+    ``node_modules`` and hidden folders are not entered, nor symbolic links to
+    folders. The native engine walks without the interpreter lock.
+    """
+    from .parser import fast_engine_enabled
+
+    if fast_engine_enabled():
+        try:
+            from crg_fast import package_json_dirs as native
+        except ImportError:
+            pass
+        else:
+            return [Path(directory) for directory in native(str(top))]
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(top):
         dirnames[:] = [d for d in dirnames if d != "node_modules" and not d.startswith(".")]
-        if "package.json" not in filenames:
-            continue
-        directory = Path(dirpath)
-        if _glob_match(directory.relative_to(root).as_posix(), pattern):
-            matches.append(directory)
-    return matches
+        if "package.json" in filenames:
+            found.append(Path(dirpath))
+    return found
 
 
 def _declared_names(importer_dir: Path, workspace_root: Path) -> frozenset[str]:

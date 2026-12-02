@@ -55,11 +55,14 @@ from .constants import (
     release_os_memory,
 )
 from .errors import GraphStoreError, is_lock_error
+from .fast_parser import RowsBlob
 from .inheritance import InheritanceIndex
 from .migrations import (
     EDGES_COMPOSITE_INDEX_SQL,
     EDGES_TARGET_RESOLUTION_INDEX_SQL,
     LATEST_VERSION,
+    NODES_COMMUNITY_INDEX_SQL,
+    NODES_SYMBOL_INDEX_SQL,
     TARGET_RESOLUTION_EXPR,
     TARGET_RESOLUTION_KINDS,
     get_schema_version,
@@ -1113,8 +1116,10 @@ def discard_corrupt_database(db_path: str | Path) -> bool:
 #: Edge indexes a fast-engine graph does without (see GraphStore._init_schema).
 LEAN_DROPPED_EDGE_INDEXES = ("idx_edges_kind", "idx_edges_composite")
 EDGES_KIND_INDEX_SQL = "CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind)"
-#: GraphStore.trim_free_pages leaves fewer free pages than this alone.
-FREE_PAGES_MIN = 256
+#: GraphStore.trim_free_pages leaves fewer free bytes than this alone (256 4 KiB pages).
+FREE_BYTES_MIN = 1024 * 1024
+#: Page size of a graph the fast engine creates (existing graphs keep theirs).
+FRESH_PAGE_SIZE = 16384
 
 
 def _lean_graph() -> bool:
@@ -1126,6 +1131,8 @@ def _lean_graph() -> bool:
 
 # Page cache for builds and updates, in KiB (see GraphStore.build_cache).
 BUILD_CACHE_KIB = 100 * 1024
+# Memory-mapped I/O for builds and updates, in bytes (see GraphStore.build_cache).
+BUILD_MMAP_BYTES = 1024 * 1024 * 1024
 
 
 class GraphStore:
@@ -1173,8 +1180,13 @@ class GraphStore:
                 if _lean_graph() and int(
                     conn.execute("PRAGMA page_count").fetchone()[0]
                 ) == 0:
-                    # Only an empty file takes it, and only before WAL: a new
-                    # graph hands the pages an update frees back to the file.
+                    # Only an empty file takes these, and only before WAL. The
+                    # page size goes first: once auto_vacuum is set, SQLite
+                    # ignores it. Larger pages mean fewer WAL frames to write
+                    # per commit; a Django build is ~10% faster and queries
+                    # are no slower.
+                    conn.execute(f"PRAGMA page_size={FRESH_PAGE_SIZE}")
+                    # A new graph hands the pages an update frees back to the file.
                     conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
                 conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=5000")
@@ -1293,6 +1305,12 @@ class GraphStore:
         # transaction. The old rows are deleted in one pass when it ends.
         self._bulk_replaced: set[str] | None = None
         self._bulk_replacing: list[str] = []
+        # While a bulk load runs over an empty graph under the native engine:
+        # the ``crg_fast.FreshStore`` that stores whole batches in one job.
+        self._bulk_fresh: Any = None
+        # Set while edges hold the target_resolution a fresh native load
+        # guessed, until refresh_target_resolution settles them.
+        self._resolution_guessed = False
         # While grouped_writes() runs: files stored in its open transaction,
         # else None.
         self._write_group: list[int] | None = None
@@ -1340,11 +1358,13 @@ class GraphStore:
         writes its rows. A build killed before it put them back would leave
         them missing, and the migrations that made them have already run.
         ``_init_schema`` restores the base schema's indexes on every open;
-        this restores the two the migrations add.
+        this restores the two the migrations add, and the two node indexes
+        a bulk load over an empty graph also drops.
         """
         present = {
             row[0] for row in self._conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'edges'"
+                "SELECT name FROM sqlite_master WHERE type = 'index' "
+                "AND tbl_name IN ('edges', 'nodes')"
             )
         }
         restored = False
@@ -1353,6 +1373,8 @@ class GraphStore:
         for name, sql in (
             ("idx_edges_composite", EDGES_COMPOSITE_INDEX_SQL),
             ("idx_edges_kind_target_resolution", EDGES_TARGET_RESOLUTION_INDEX_SQL),
+            ("idx_nodes_community", NODES_COMMUNITY_INDEX_SQL),
+            ("idx_nodes_symbol", NODES_SYMBOL_INDEX_SQL),
         ):
             if lean and name in LEAN_DROPPED_EDGE_INDEXES:
                 if name in present:
@@ -1366,7 +1388,7 @@ class GraphStore:
         if restored or dropped:
             self._conn.commit()
         if restored:
-            logger.warning("Restored edge indexes an interrupted build left out")
+            logger.warning("Restored graph indexes an interrupted build left out")
 
     def _invalidate_cache(self) -> None:
         """Invalidate the cached NetworkX graph after write operations."""
@@ -1380,16 +1402,34 @@ class GraphStore:
         """Give a build or update a 100 MB page cache, then put the old size back.
 
         Each edge insert also updates indexes keyed on the target name, so on a
-        large graph the default 2 MB cache misses on nearly every row. The store
-        can stay open afterwards (watch mode, the MCP server), so the pages are
-        released when the build ends.
+        large graph the default 2 MB cache misses on nearly every row. The
+        resolver and post-build passes scan whole tables, so the database is
+        also memory-mapped (up to 1 GB) and those scans read pages in place
+        instead of copying each one. The store can stay open afterwards (watch
+        mode, the MCP server), so the pages and the mapping are released when
+        the build ends.
+
+        Automatic WAL checkpoints are off for the same span. Each large commit
+        otherwise copied the WAL into the database and synced it, rewriting
+        pages the next pass changes again. The next commit after the build, or
+        closing the store, checkpoints once, and a fast full build truncates
+        the WAL itself.
         """
         previous = int(self._conn.execute("PRAGMA cache_size").fetchone()[0])
+        row = self._conn.execute("PRAGMA mmap_size").fetchone()
+        previous_mmap = int(row[0]) if row is not None else 0
         self._conn.execute(f"PRAGMA cache_size=-{BUILD_CACHE_KIB}")
+        self._conn.execute(f"PRAGMA mmap_size={max(previous_mmap, BUILD_MMAP_BYTES)}")
+        previous_checkpoint = int(
+            self._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+        )
+        self._conn.execute("PRAGMA wal_autocheckpoint=0")
         try:
             yield
         finally:
+            self._conn.execute(f"PRAGMA wal_autocheckpoint={previous_checkpoint}")
             self._conn.execute(f"PRAGMA cache_size={previous}")
+            self._conn.execute(f"PRAGMA mmap_size={previous_mmap}")
             self._conn.execute("PRAGMA shrink_memory")
 
     def shrink_memory(self, clear_nx_cache: bool = True) -> None:
@@ -1418,7 +1458,8 @@ class GraphStore:
             conn.commit()
         free = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
         pages = int(conn.execute("PRAGMA page_count").fetchone()[0])
-        if free < FREE_PAGES_MIN or free * 10 < pages:
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        if free * page_size < FREE_BYTES_MIN or free * 10 < pages:
             return 0
         try:
             if int(conn.execute("PRAGMA auto_vacuum").fetchone()[0]) == 2:
@@ -2305,19 +2346,29 @@ class GraphStore:
         parse, keeps its old edges.
         """
         old_max_id = self._conn.execute("SELECT MAX(id) FROM edges").fetchone()[0]
+        fresh = self._fresh_store() if old_max_id is None else None
+        # Over an empty graph the node indexes go too: nothing the store reads
+        # needs them while native jobs write the rows.
+        tables = ("edges", "nodes") if fresh is not None else ("edges",)
         indexes = self._conn.execute(
             "SELECT name, sql FROM sqlite_master WHERE type = 'index' "
-            "AND tbl_name = 'edges' AND sql IS NOT NULL ORDER BY rowid"
+            f"AND tbl_name IN ({', '.join('?' for _ in tables)}) "  # nosec B608
+            "AND sql IS NOT NULL ORDER BY rowid",
+            tables,
         ).fetchall()
         for name, _sql in indexes:
             self._conn.execute(f'DROP INDEX IF EXISTS "{name}"')  # nosec B608
         self._conn.commit()
+        self._bulk_fresh = fresh
+        if fresh is not None:
+            self._resolution_guessed = True
         self._bulk_edge_files = set()
         self._bulk_replaced = set() if old_max_id is not None else None
         self._bulk_replacing.clear()
         try:
             yield True
         finally:
+            self._bulk_fresh = None
             self._bulk_edge_files = None
             replaced, self._bulk_replaced = self._bulk_replaced, None
             self._bulk_replacing.clear()
@@ -2328,7 +2379,7 @@ class GraphStore:
             present = {
                 row[0] for row in self._conn.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'index' "
-                    "AND tbl_name = 'edges'"
+                    "AND tbl_name IN ('edges', 'nodes')"
                 )
             }
             for name, sql in indexes:
@@ -2336,14 +2387,93 @@ class GraphStore:
                     self._conn.execute(sql)
             self._conn.commit()
 
+    def takes_rows_blobs(self) -> bool:
+        """Whether :meth:`store_file_batch` stores ``RowsBlob`` rows natively now."""
+        return self._bulk_fresh is not None
+
+    def _fresh_store(self) -> Any:
+        """A ``crg_fast.FreshStore`` for a bulk load over an empty graph, else None."""
+        if not self._native_sql:
+            return None
+        try:
+            import crg_fast
+        except ImportError:
+            return None
+        if not hasattr(crg_fast, "FreshStore") or not hasattr(crg_fast, "file_rows_blob"):
+            return None
+        if self._conn.execute("SELECT 1 FROM nodes LIMIT 1").fetchone() is not None:
+            return None
+        return crg_fast.FreshStore()
+
+    def _store_fresh_batch(
+        self, fresh: Any, batch: list[tuple[str, list[NodeInfo], list[EdgeInfo], str]]
+    ) -> None:
+        """:meth:`_replace_file_data` for each file of *batch*, in native jobs.
+
+        A job stores files until one it cannot store exactly as Python would
+        (rows already under its path, a value it does not read as Python
+        does); that file is stored here and the next job takes the rest.
+        Must be called inside an open transaction.
+        """
+        import crg_fast
+
+        normalized = [normalize_file_path(file_path) for file_path, _, _, _ in batch]
+        blobs = []
+        for index, (path, (file_path, nodes, edges, fhash)) in enumerate(zip(normalized, batch)):
+            if isinstance(nodes, RowsBlob):
+                if nodes.path == path:
+                    blobs.append(nodes.blob)
+                    continue
+                nodes, edges = nodes.infos()
+                batch[index] = (file_path, nodes, edges, fhash)
+            blobs.append(
+                crg_fast.file_rows_blob(path, nodes, edges, fhash)
+                if type(nodes) is list and type(edges) is list else None
+            )
+        stems = [PurePosixPath(path or "").stem for path in normalized]
+        codec = self._codec_fields()
+        start = 0
+        while start < len(batch):
+            token = fresh.stage(blobs[start:], stems[start:], codec)
+            try:
+                row = self._conn.execute("SELECT crg_run(?)", (token,)).fetchone()
+            except BaseException:
+                crg_fast.discard_job(token)
+                raise
+            stored = max(int(row[0]), 0)
+            if self._bulk_edge_files is not None:
+                if fresh.bulk_active:
+                    self._bulk_edge_files.update(normalized[start:start + stored])
+                else:
+                    self._bulk_edge_files = None
+            start += stored
+            if start >= len(batch):
+                break
+            file_path, nodes, edges, fhash = batch[start]
+            if isinstance(nodes, RowsBlob):
+                nodes, edges = nodes.infos()
+            self._replace_file_data(file_path, nodes, edges, fhash)
+            fresh.note(
+                [normalized[start], *{node.file_path for node in nodes}],
+                self._bulk_edge_files is not None,
+            )
+            start += 1
+        self._invalidate_cache()
+
     def store_file_batch(
         self, batch: list[tuple[str, list[NodeInfo], list[EdgeInfo], str]]
     ) -> None:
         """Atomically replace data for a batch of files in one transaction."""
         self._begin_immediate()
         try:
-            for file_path, nodes, edges, fhash in batch:
-                self._replace_file_data(file_path, nodes, edges, fhash)
+            fresh = self._bulk_fresh
+            if fresh is not None:
+                self._store_fresh_batch(fresh, batch)
+            else:
+                for file_path, nodes, edges, fhash in batch:
+                    if isinstance(nodes, RowsBlob):
+                        nodes, edges = nodes.infos()
+                    self._replace_file_data(file_path, nodes, edges, fhash)
             self._conn.commit()
         except BaseException:
             self._conn.rollback()
@@ -2407,6 +2537,8 @@ class GraphStore:
 
     def _replace_file_edges(self, normalized: str, edges: list[EdgeInfo]) -> None:
         """Replace one file's edges. Must be called inside an open transaction."""
+        if self._native_replace(normalized, None, edges, ""):
+            return
         # The edges come from a fresh parse and name base identities; align
         # them with the collision identities this file's rows already hold.
         stored = self._conn.execute(
@@ -2451,6 +2583,53 @@ class GraphStore:
             self._invalidate_cache()
         return cursor.rowcount
 
+    def _native_replace(
+        self, normalized: str, nodes: list[NodeInfo] | None, edges: list[EdgeInfo], fhash: str,
+    ) -> bool:
+        """:meth:`_replace_file_data` (or, with *nodes* None,
+        :meth:`_replace_file_edges`) as one native job, with the same bulk
+        bookkeeping. False when the job cannot store the file exactly as
+        Python would; it has then written nothing.
+        """
+        if not self._native_sql:
+            return False
+        try:
+            import crg_fast
+        except ImportError:
+            return False
+        if not hasattr(crg_fast, "stage_store_file"):
+            return False
+        if type(edges) is not list or (nodes is not None and type(nodes) is not list):
+            return False
+        blob = crg_fast.file_rows_blob(normalized, nodes or [], edges, fhash)
+        if blob is None:
+            return False
+        bulk_files = self._bulk_edge_files
+        delete_edges = bulk_files is None or normalized in bulk_files
+        codec = self._codec_fields()
+        if nodes is None:
+            token = crg_fast.stage_store_edges(blob, codec, delete_edges)
+        else:
+            token = crg_fast.stage_store_file(
+                blob, PurePosixPath(normalized or "").stem, codec, delete_edges,
+            )
+        try:
+            row = self._conn.execute("SELECT crg_run(?)", (token,)).fetchone()
+        except BaseException:
+            crg_fast.discard_job(token)
+            raise
+        foreign = int(row[0])
+        if foreign < 0:
+            return False
+        if self._bulk_replaced is not None:
+            self._bulk_replacing.append(normalized)
+        if bulk_files is not None:
+            if foreign:
+                self._bulk_edge_files = None
+            else:
+                bulk_files.add(normalized)
+        return True
+
     def _replace_file_data(
         self, file_path: str, nodes: list[NodeInfo], edges: list[EdgeInfo], fhash: str = ""
     ) -> None:
@@ -2468,6 +2647,9 @@ class GraphStore:
         Must be called inside an open transaction (BEGIN IMMEDIATE).
         """
         normalized = normalize_file_path(file_path)
+        if self._native_replace(normalized, nodes, edges, fhash):
+            self._invalidate_cache()
+            return
         # Same-file definitions that share a base qualified name keep their
         # own rows (#585). Plan identities before the old rows are deleted.
         identities = self._plan_file_identities(normalized, nodes)
@@ -2909,6 +3091,41 @@ class GraphStore:
         """Commit, then write ``sqlite_stat1``; see ``migrations.refresh_planner_stats``."""
         self.commit()
         refresh_planner_stats(self._conn)
+        if self._resolution_guessed:
+            self._unguess_resolution_stats()
+
+    def _unguess_resolution_stats(self) -> None:
+        """Write the planner statistics a graph without guessed resolutions gets.
+
+        A fresh native load writes each edge's likely ``target_resolution``
+        (see ``guessed_certainty`` in the native store), so the refresh
+        rewrites only the rows it got wrong. Until that refresh every other
+        store holds NULL there, so ``kind, target_resolution`` has exactly as
+        many distinct prefixes as ``kind``: that index's last statistic is
+        put back to its ``kind`` one, as ANALYZE would have written it.
+        """
+        try:
+            row = self._conn.execute(
+                "SELECT stat FROM sqlite_stat1 WHERE tbl = 'edges' "
+                "AND idx = 'idx_edges_kind_target_resolution'"
+            ).fetchone()
+            if row is None:
+                return
+            parts = str(row[0]).split(" ")
+            if len(parts) < 3 or not all(part.isdigit() for part in parts[:3]):
+                return
+            parts[2] = parts[1]
+            self._conn.execute(
+                "UPDATE sqlite_stat1 SET stat = ? WHERE tbl = 'edges' "
+                "AND idx = 'idx_edges_kind_target_resolution'",
+                (" ".join(parts),),
+            )
+            self._conn.commit()
+            # Load the rewritten row into the query planner.
+            self._conn.execute("ANALYZE sqlite_schema")
+        except sqlite3.OperationalError as exc:
+            self._conn.rollback()
+            logger.warning("Could not refresh query planner statistics: %s", exc)
 
     def rollback(self) -> None:
         """Rollback the current transaction."""
@@ -4036,6 +4253,11 @@ class GraphStore:
         # takes up edges an earlier pass settled.
         try:
             self._collect_endpoint_rows()
+            folded = self._native_link_fold()
+            if folded >= 0:
+                self._resolution_guessed = False
+                self._settle_collision_endpoints(None)
+                return folded
             self._resolve_inherited_endpoints()
             self._settle_unbound_endpoints()
             # Read before the refresh's own writes; triggers off before them.
@@ -4050,6 +4272,7 @@ class GraphStore:
                 if changed < 0:
                     changed = self._certainty_refresh_sql()
                 self._conn.commit()
+                self._resolution_guessed = False
             except BaseException:
                 self._conn.rollback()
                 raise
@@ -4062,6 +4285,23 @@ class GraphStore:
             if getattr(self, "_certainty_scope_floor", None) is not None:
                 self._end_certainty_scope()
         return changed
+
+    def _native_link_fold(self) -> int:
+        """A full refresh's inherited, unbound and certainty passes in one job.
+
+        The edges are read once, the three passes run on them in memory in
+        the order the separate jobs run, and each row is written once. Only
+        without the certainty capture (a full refresh). Returns the certainty
+        refresh's count, or -1 having written nothing: the caller then runs
+        the passes one by one.
+        """
+        if not self._native_sql or getattr(self, "_certainty_scope_floor", None) is not None:
+            return -1
+        return self._native_resolver_job(
+            "stage_link_fold",
+            list(_RESOLVER_BOUND_KEYS),
+            (_SCORE_UNRESOLVED, _SCORE_AMBIGUOUS, _SCORE_INFERRED, _SCORE_EXTRACTED),
+        )
 
     def _native_certainty_refresh(self, scope_floor: Optional[int] = None) -> int:
         """The four UPDATEs of ``_certainty_refresh_sql`` in one native pass.

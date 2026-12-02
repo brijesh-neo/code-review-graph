@@ -40,7 +40,7 @@ fn camel_parts(run: &[u8]) -> Vec<&[u8]> {
 }
 
 /// `_index_tokens(*values)`.
-fn index_tokens(values: &[&str]) -> String {
+pub(crate) fn index_tokens(values: &[&str]) -> String {
     let mut out: Vec<&[u8]> = Vec::new();
     let mut seen: Vec<Vec<u8>> = Vec::new();
     for value in values {
@@ -68,7 +68,7 @@ fn index_tokens(values: &[&str]) -> String {
 }
 
 /// `" ".join(raw.split())[:400] or None` for ASCII *raw*.
-fn ascii_docstring(raw: &str) -> Option<String> {
+pub(crate) fn ascii_docstring(raw: &str) -> Option<String> {
     // ``str.split()`` also splits at the ASCII separators \x1c-\x1f.
     let words = raw
         .split(|c: char| c.is_ascii_whitespace() || c == '\x0b' || ('\x1c'..='\x1f').contains(&c))

@@ -8,7 +8,7 @@ repository. They now share one tree, and the result is the same.
 
 import ast
 
-from code_review_graph.parser import CodeParser
+from code_review_graph.parser import CodeParser, fast_engine_enabled
 
 _SOURCE = '''\
 from typing import TYPE_CHECKING
@@ -42,7 +42,9 @@ def test_the_whole_file_is_parsed_once(tmp_path, monkeypatch):
     parser = CodeParser()
     parser.clear_caches()
     nodes, edges = parser.parse_bytes(path, _SOURCE.encode())
-    assert len(whole_file) == 1
+    # The native engine (CRG_FAST_ENGINE) finds dead branches in the
+    # tree-sitter tree and needs no ``ast`` tree at all.
+    assert len(whole_file) == (0 if fast_engine_enabled() else 1)
 
     # The passes still see what they look for.
     calls = {e.line for e in edges if e.kind == "CALLS" and e.target.endswith("helper")}

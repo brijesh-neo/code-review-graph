@@ -25,7 +25,7 @@ fn push_u16(out: &mut String, unit: u32) {
 }
 
 /// `c_encode_basestring_ascii`: printable ASCII as is, the rest escaped.
-fn push_str(out: &mut String, text: &str) {
+pub(crate) fn push_str(out: &mut String, text: &str) {
     out.push('"');
     for c in text.chars() {
         match c {
@@ -146,4 +146,10 @@ pub fn json_dumps<'py>(
     fallback: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     dumps_or(py, value, fallback)
+}
+
+/// `json.dumps(value)` when the value is plain, else None (Python's to write).
+pub(crate) fn plain_dumps(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let mut out = String::new();
+    Ok(push_value(&mut out, value, 0)?.then_some(out))
 }

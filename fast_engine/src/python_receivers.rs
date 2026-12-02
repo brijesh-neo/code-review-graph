@@ -1,15 +1,16 @@
 //! The tree walks of `CodeParser._collect_python_receiver_evidence`.
 //!
-//! The scope bookkeeping, the node dispatch and the pure-syntax checks run
-//! here. Whatever reads other files or the import resolver (binding evidence,
-//! class evidence, property definitions, import bindings) is still the Python
-//! code, called back with the same arguments at the same point of the walk, so
-//! the result is the one the Python walk builds.
+//! The scope bookkeeping, the node dispatch, binding and class evidence run
+//! here (see `py_evidence`). What reads other files (module return
+//! annotations, property definitions, class identities, module resolution)
+//! is still the Python code, called back with the same arguments, so the
+//! result is the one the Python walk builds.
 
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySet, PyString, PyTuple};
 
+use crate::py_evidence::{Ctx, Ev, Receivers, ScopeView};
 use crate::{Node, TreeData};
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ const STATEMENT_FREE_TYPES: &[&str] = &[
     "comment",
 ];
 
-type TsNode<'a> = tree_sitter::Node<'a>;
+type TsNode<'a> = crate::arena::ANode<'a>;
 
 pub(crate) struct Walk<'py, 'a> {
     pub(crate) py: Python<'py>,
@@ -42,8 +43,55 @@ fn decode(bytes: &[u8]) -> String {
 
 /// Python's `str.strip()`: `char::is_whitespace` plus the four separators
 /// Python also counts as space.
-fn py_strip(text: &str) -> &str {
+pub(crate) fn py_strip(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+}
+
+/// Python's `str.lstrip()`.
+fn py_lstrip(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+}
+
+/// `CodeParser._TRANSPARENT_TYPE_WRAPPERS`.
+pub(crate) const TRANSPARENT_TYPE_WRAPPERS: &[&str] = &["Annotated", "Optional", "Type"];
+/// `CodeParser._NON_RECEIVER_TYPE_NAMES` plus the scalar names
+/// `_base_type_name` refuses.
+const NON_RECEIVER_TYPE_NAMES: &[&str] = &[
+    "Array", "Collection", "Dict", "Iterable", "List", "Map", "Mapping", "MutableList",
+    "MutableMap", "MutableMapping", "ReadonlyArray", "Sequence", "Set", "Tuple", "Union",
+    "dict", "frozenset", "list", "set", "tuple", "None", "bool", "boolean", "float", "int",
+    "number", "str", "string", "unknown", "void",
+];
+
+/// `CodeParser._base_type_name`: the receiver class of an annotation.
+pub(crate) fn base_type_name(annotation: &str) -> Option<&str> {
+    let mut current = py_strip(annotation);
+    for _ in 0..4 {
+        // ``["']?([A-Za-z_][A-Za-z0-9_.]*)`` searched: the name starts at the
+        // first ASCII letter or underscore.
+        let start = current.bytes().position(|b| b.is_ascii_alphabetic() || b == b'_')?;
+        let tail = &current[start..];
+        let len = tail
+            .bytes()
+            .position(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'.'))
+            .unwrap_or(tail.len());
+        let name = &tail[..len];
+        let outer = last_dotted(name);
+        let remainder = py_lstrip(&tail[len..]);
+        if remainder.starts_with("[]") {
+            return None;
+        }
+        if TRANSPARENT_TYPE_WRAPPERS.contains(&outer) {
+            let opening = [current.find('['), current.find('<')].into_iter().flatten().min()?;
+            current = py_lstrip(&current[opening + 1..]);
+            continue;
+        }
+        if NON_RECEIVER_TYPE_NAMES.contains(&outer) {
+            return None;
+        }
+        return Some(outer);
+    }
+    None
 }
 
 fn last_dotted(text: &str) -> &str {
@@ -96,10 +144,10 @@ impl<'py, 'a> Walk<'py, 'a> {
     fn decorator_names(&self, node: TsNode<'_>) -> Vec<String> {
         let mut names = Vec::new();
         if let Some(parent) = node.parent() {
-            if parent.kind() == "decorated_definition" {
+            if parent.k() == "decorated_definition" {
                 let mut cursor = parent.walk();
                 for sibling in parent.children(&mut cursor) {
-                    if sibling.kind() == "decorator" {
+                    if sibling.k() == "decorator" {
                         let text = self.text(sibling);
                         names.push(py_strip(text.trim_start_matches('@')).to_string());
                     }
@@ -110,16 +158,16 @@ impl<'py, 'a> Walk<'py, 'a> {
     }
 
     fn first_parameter_name(&self, function: TsNode<'_>) -> Option<String> {
-        let parameters = function.child_by_field_name("parameters")?;
+        let parameters = function.field("parameters")?;
         let mut cursor = parameters.walk();
         let first = parameters.named_children(&mut cursor).next()?;
-        match first.kind() {
+        match first.k() {
             "identifier" => Some(self.text(first)),
             "typed_parameter" | "typed_default_parameter" | "default_parameter" => {
                 let mut cursor = first.walk();
                 let name = first
                     .children(&mut cursor)
-                    .find(|child| child.kind() == "identifier");
+                    .find(|child| child.k() == "identifier");
                 name.map(|name| self.text(name))
             }
             _ => None,
@@ -164,12 +212,12 @@ impl<'py, 'a> Walk<'py, 'a> {
     fn is_attribute_store_target(attribute: TsNode<'_>) -> bool {
         let mut parent = attribute.parent();
         while let Some(current) = parent {
-            match current.kind() {
+            match current.k() {
                 "attribute" | "subscript" | "augmented_assignment" => return false,
                 "assignment" | "for_statement" | "for_in_clause" => {
                     let target = current
-                        .child_by_field_name("left")
-                        .or_else(|| current.child_by_field_name("target"));
+                        .field("left")
+                        .or_else(|| current.field("target"));
                     return match target {
                         Some(target) => {
                             target.start_byte() <= attribute.start_byte()
@@ -179,7 +227,7 @@ impl<'py, 'a> Walk<'py, 'a> {
                     };
                 }
                 "as_pattern" => {
-                    return match current.child_by_field_name("alias") {
+                    return match current.field("alias") {
                         Some(alias) => Self::node_is_in_child(attribute, alias),
                         None => false,
                     };
@@ -197,31 +245,31 @@ impl<'py, 'a> Walk<'py, 'a> {
         &self,
         node: TsNode<'_>,
     ) -> (Option<String>, Option<String>) {
-        let callee = node.child_by_field_name("function").or_else(|| node.child(0));
+        let callee = node.field("function").or_else(|| node.child(0));
         let Some(callee) = callee else {
             return (None, None);
         };
-        if !matches!(callee.kind(), "attribute" | "member_expression") {
+        if !matches!(callee.k(), "attribute" | "member_expression") {
             return (None, None);
         }
-        let object = callee.child_by_field_name("object");
+        let object = callee.field("object");
         let property = callee
-            .child_by_field_name("attribute")
-            .or_else(|| callee.child_by_field_name("property"));
+            .field("attribute")
+            .or_else(|| callee.field("property"));
         let (Some(object), Some(property)) = (object, property) else {
             return (None, None);
         };
         let method = self.text(property);
-        if matches!(object.kind(), "identifier" | "simple_identifier" | "self" | "this") {
+        if matches!(object.k(), "identifier" | "simple_identifier" | "self" | "this") {
             return (Some(self.text(object)), Some(method));
         }
-        if matches!(object.kind(), "attribute" | "member_expression") {
-            let root = object.child_by_field_name("object");
+        if matches!(object.k(), "attribute" | "member_expression") {
+            let root = object.field("object");
             let field = object
-                .child_by_field_name("attribute")
-                .or_else(|| object.child_by_field_name("property"));
+                .field("attribute")
+                .or_else(|| object.field("property"));
             if let (Some(root), Some(field)) = (root, field) {
-                if matches!(root.kind(), "identifier" | "self" | "this")
+                if matches!(root.k(), "identifier" | "self" | "this")
                     && matches!(self.raw_text(root), b"self" | b"this")
                 {
                     return (Some(self.text(field)), Some(method));
@@ -261,17 +309,74 @@ pub(crate) fn truthy(value: &Option<String>) -> bool {
     value.as_deref().is_some_and(|text| !text.is_empty())
 }
 
+impl<'py> Scope<'py> {
+    fn view(&self) -> ScopeView<'_, 'py> {
+        ScopeView {
+            env: Some(&self.env),
+            class_fields: Some(&self.class_fields),
+            current_class: self.current_class.as_deref(),
+            instance_receiver: self.instance_receiver.as_deref(),
+            class_receiver: self.class_receiver.as_deref(),
+        }
+    }
+}
+
 impl<'py, 'a> Walk<'py, 'a> {
-    fn binding_args(&self, scope: &Scope<'py>) -> [Bound<'py, PyAny>; 5] {
-        [
-            scope.env.clone().into_any(),
-            scope.class_fields.clone().into_any(),
-            self.opt_str(&scope.current_class),
-            self.opt_str(&scope.instance_receiver),
-            self.opt_str(&scope.class_receiver),
-        ]
+    /// `CodeParser._typed_bindings_from_node(node, "python")` of an
+    /// assignment or typed parameter: its one binding, if any.
+    pub(crate) fn python_typed_binding(&self, node: TsNode<'_>) -> Option<(String, String)> {
+        let mut cursor = node.walk();
+        let name = node.field("left").or_else(|| {
+            node.children(&mut cursor).find(|child| child.k() == "identifier")
+        })?;
+        let type_node = node.field("type")?;
+        let name = self.text(name);
+        let annotation = self.text(type_node);
+        let type_name = base_type_name(&annotation)?;
+        if name.is_empty() {
+            return None;
+        }
+        Some((name, type_name.to_string()))
     }
 
+    /// `CodeParser._collect_function_typed_parameters(function, "python")`,
+    /// in the order its dict assigns them (a repeated name keeps the last
+    /// type but its first position, as the dict does).
+    pub(crate) fn typed_parameters(
+        &self,
+        function: TsNode<'_>,
+        node: TsNode<'_>,
+        depth: usize,
+        out: &mut Vec<(String, String)>,
+    ) {
+        if depth > self.max_depth {
+            return;
+        }
+        let kind = node.k();
+        if node != function && kind == "function_definition" {
+            return;
+        }
+        if kind == "typed_parameter" || kind == "typed_default_parameter" {
+            if let Some((name, type_name)) = self.python_typed_binding(node) {
+                match out.iter_mut().find(|(seen, _)| *seen == name) {
+                    Some(slot) => slot.1 = type_name,
+                    None => out.push((name, type_name)),
+                }
+            }
+            return;
+        }
+        if matches!(kind, "block" | "statement_block" | "function_body") {
+            return;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            self.typed_parameters(function, child, depth + 1, out);
+        }
+    }
+
+}
+
+impl<'py, 'a> Receivers<'py, 'a> {
     fn bind(
         &self,
         left: Option<TsNode<'_>>,
@@ -279,35 +384,17 @@ impl<'py, 'a> Walk<'py, 'a> {
         type_node: Option<TsNode<'_>>,
         scope: &Scope<'py>,
     ) -> PyResult<()> {
-        let [env, fields, class, inst, cls] = self.binding_args(scope);
-        let args = PyTuple::new(
-            self.py,
-            [
-                self.wrap_opt(left)?,
-                self.wrap_opt(value)?,
-                self.wrap_opt(type_node)?,
-                env,
-                fields,
-                class,
-                inst,
-                cls,
-            ],
-        )?;
-        self.call(intern!(self.py, "bind_targets"), args)?;
+        let view = scope.view();
+        for (name, path) in self.binding_targets(left) {
+            if let Some(bound) = self.binding_evidence(value, type_node, &path, &view)? {
+                scope.env.set_item(name, bound.to_py(self.py)?)?;
+            }
+        }
         Ok(())
     }
 
-    fn class_evidence(
-        &self,
-        expression: Option<TsNode<'_>>,
-        scope: &Scope<'py>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let [env, fields, class, inst, cls] = self.binding_args(scope);
-        let args = PyTuple::new(
-            self.py,
-            [self.wrap_opt(expression)?, env, fields, class, inst, cls],
-        )?;
-        self.call(intern!(self.py, "expression_class_evidence"), args)
+    fn class_evidence(&self, expression: Option<TsNode<'_>>, scope: &Scope<'py>) -> PyResult<Option<Ev>> {
+        self.expression_class_evidence(expression, &scope.view())
     }
 
     fn walk_children(
@@ -318,7 +405,7 @@ impl<'py, 'a> Walk<'py, 'a> {
         skip_leaves: bool,
         out: &Outputs<'py>,
     ) -> PyResult<()> {
-        for child in Self::children(node) {
+        for child in Walk::children(node) {
             if skip_leaves && child.child_count() == 0 {
                 continue;
             }
@@ -338,12 +425,13 @@ impl<'py, 'a> Walk<'py, 'a> {
             return Ok(());
         }
         let py = self.py;
-        match node.kind() {
+        match node.k() {
             "class_definition" => {
-                let fields = self
-                    .call(intern!(py, "class_fields"), (self.wrap(node)?,))?
-                    .cast_into::<PyDict>()?;
-                let nested_class = match node.child_by_field_name("name") {
+                let fields = PyDict::new(py);
+                for (name, found) in self.class_fields(node)? {
+                    fields.set_item(name, found.to_py(py)?)?;
+                }
+                let nested_class = match node.field("name") {
                     Some(name) => Some(self.text(name)),
                     None => scope.current_class.clone(),
                 };
@@ -373,14 +461,13 @@ impl<'py, 'a> Walk<'py, 'a> {
                 for parameter in parameter_names.try_iter()? {
                     scoped.call_method1(intern!(py, "pop"), (parameter?, py.None()))?;
                 }
-                let typed = self
-                    .call(intern!(py, "typed_parameters"), (self.wrap(node)?,))?
-                    .cast_into::<PyDict>()?;
+                let mut typed: Vec<(String, String)> = Vec::new();
+                self.typed_parameters(node, node, 0, &mut typed);
                 let class_tag = intern!(py, "class");
-                for (name, type_name) in typed.iter() {
+                for (name, type_name) in typed {
                     scoped.set_item(name, (class_tag, type_name))?;
                 }
-                let function_name = match node.child_by_field_name("name") {
+                let function_name = match node.field("name") {
                     Some(name) => Some(self.text(name)),
                     None => scope.current_function.clone(),
                 };
@@ -429,20 +516,20 @@ impl<'py, 'a> Walk<'py, 'a> {
                 // The right-hand side is evaluated before the name is rebound.
                 self.walk_children(node, scope, depth, false, out)?;
                 return self.bind(
-                    node.child_by_field_name("left"),
-                    node.child_by_field_name("right"),
-                    node.child_by_field_name("type"),
+                    node.field("left"),
+                    node.field("right"),
+                    node.field("type"),
                     scope,
                 );
             }
             "as_pattern" => {
                 self.walk_children(node, scope, depth, false, out)?;
-                let alias = node.child_by_field_name("alias");
+                let alias = node.field("alias");
                 let value = node.child(0);
                 // The Python walk's ``value is not alias`` compares two fresh
                 // node objects, so it always holds.
                 if let (Some(alias), Some(value)) = (alias, value) {
-                    let target = if alias.kind() == "as_pattern_target" && alias.child_count() > 0
+                    let target = if alias.k() == "as_pattern_target" && alias.child_count() > 0
                     {
                         alias.child(0)
                     } else {
@@ -453,30 +540,32 @@ impl<'py, 'a> Walk<'py, 'a> {
                 return Ok(());
             }
             "attribute" => {
-                let owner = node.child_by_field_name("object");
-                let property = node.child_by_field_name("attribute");
+                let owner = node.field("object");
+                let property = node.field("attribute");
                 let owner_evidence = self.class_evidence(owner, scope)?;
-                if !Self::is_attribute_store_target(node) {
+                // The store-target check walks the ancestors, so it runs only
+                // for an attribute that could record a read.
+                if let (Some(Ev::Class(owner_class)), Some(property)) = (owner_evidence, property) {
                     let start = node.start_position();
                     let line = start.row + 1;
-                    if !out.unreachable.contains((line, start.column))?
-                        && !owner_evidence.is_none()
-                        && owner_evidence.get_item(0)?.eq("class")?
-                    {
-                        if let Some(property) = property {
-                            let args = PyTuple::new(
-                                py,
-                                [
-                                    owner_evidence.get_item(1)?,
-                                    PyString::new(py, &self.text(property)).into_any(),
-                                    self.wrap_opt(owner)?,
-                                    self.opt_str(&scope.current_function),
-                                    self.opt_str(&scope.current_class),
-                                    self.opt_str(&scope.class_receiver),
-                                    line.into_pyobject(py)?.into_any(),
-                                ],
-                            )?;
-                            self.call(intern!(py, "property_read"), args)?;
+                    if !Walk::is_attribute_store_target(node) {
+                        if !out.unreachable.contains((line, start.column))? {
+                            let name = self.text(property);
+                            if let Some(definition) = self.property_definition(&owner_class, &name)? {
+                                let args = PyTuple::new(
+                                    py,
+                                    [
+                                        definition.into_pyobject(py)?.into_any(),
+                                        PyString::new(py, &name).into_any(),
+                                        self.wrap_opt(owner)?,
+                                        self.opt_str(&scope.current_function),
+                                        self.opt_str(&scope.current_class),
+                                        self.opt_str(&scope.class_receiver),
+                                        line.into_pyobject(py)?.into_any(),
+                                    ],
+                                )?;
+                                self.call(intern!(py, "property_read"), args)?;
+                            }
                         }
                     }
                 }
@@ -495,16 +584,15 @@ impl<'py, 'a> Walk<'py, 'a> {
                     out.evidence.set_item((line, receiver), found)?;
                 } else if truthy(&method) {
                     let method = method.unwrap();
-                    let mut constructed =
-                        self.call(intern!(py, "expression_receiver_evidence"), (self.wrap(node)?,))?;
+                    let mut constructed = self.expression_receiver_evidence(node)?;
                     if constructed.is_none() {
                         let receiver_node = node
-                            .child_by_field_name("function")
-                            .filter(|callee| callee.kind() == "attribute")
-                            .and_then(|callee| callee.child_by_field_name("object"));
+                            .field("function")
+                            .filter(|callee| callee.k() == "attribute")
+                            .and_then(|callee| callee.field("object"));
                         constructed = self.class_evidence(receiver_node, scope)?;
                     }
-                    if !constructed.is_none() {
+                    if let Some(constructed) = constructed {
                         let key = (line, format!("{}{}", out.expr_key, method));
                         let list = match out.expression_evidence.get_item(&key)? {
                             Some(list) => list.cast_into::<PyList>()?,
@@ -514,7 +602,7 @@ impl<'py, 'a> Walk<'py, 'a> {
                                 list
                             }
                         };
-                        list.append(constructed)?;
+                        list.append(constructed.to_py(py)?)?;
                     }
                 }
             }
@@ -534,6 +622,7 @@ pub fn python_receiver_walk<'py>(
     root: &Bound<'py, Node>,
     module_env: Bound<'py, PyDict>,
     callbacks: Bound<'py, PyAny>,
+    context: Bound<'py, PyAny>,
     unreachable: Bound<'py, PyAny>,
     function_scopes: Bound<'py, PyAny>,
     max_depth: usize,
@@ -544,6 +633,7 @@ pub fn python_receiver_walk<'py>(
     let tree = &node.tree;
     let source = tree.source.bind(py).as_bytes();
     let walk = Walk { py, tree, source, callbacks, max_depth };
+    let walk = Receivers::new(walk, Ctx::from_py(&context)?);
     let out = Outputs {
         evidence,
         expression_evidence: PyDict::new(py),
@@ -559,7 +649,7 @@ pub fn python_receiver_walk<'py>(
         instance_receiver: None,
         class_receiver: None,
     };
-    let ts_root = unsafe { tree_sitter::Node::from_raw(node.raw.0) };
+    let ts_root = node.tree.arena().node(node.raw.0);
     walk.walk(ts_root, &scope, 0, &out)?;
     Ok(out.expression_evidence)
 }
@@ -585,11 +675,11 @@ impl<'py, 'a> Walk<'py, 'a> {
             return Ok(());
         }
         let py = self.py;
-        let kind = node.kind();
+        let kind = node.k();
         let mut owner_class = owner_class;
         let mut in_function = in_function;
         if kind == "class_definition" {
-            if let Some(name) = node.child_by_field_name("name") {
+            if let Some(name) = node.field("name") {
                 let name = self.text(name);
                 if out.class_names.contains(name.as_str())? {
                     out.ambiguous_property_classes.add(name.as_str())?;
@@ -599,8 +689,8 @@ impl<'py, 'a> Walk<'py, 'a> {
             }
             in_function = false;
         } else if kind == "function_definition" && truthy(&owner_class) && !in_function {
-            let name = node.child_by_field_name("name");
-            let return_node = node.child_by_field_name("return_type");
+            let name = node.field("name");
+            let return_node = node.field("return_type");
             if let Some(name) = name {
                 if self
                     .decorator_names(node)
@@ -615,8 +705,8 @@ impl<'py, 'a> Walk<'py, 'a> {
                 }
             }
         } else if kind == "function_definition" && owner_class.is_none() && !in_function {
-            let name = node.child_by_field_name("name");
-            let type_node = node.child_by_field_name("return_type");
+            let name = node.field("name");
+            let type_node = node.field("return_type");
             if let (Some(name), Some(type_node)) = (name, type_node) {
                 let name = self.text(name);
                 let annotation = self.text(type_node);
@@ -671,6 +761,6 @@ pub fn python_scan_declarations<'py>(
         local_returns,
         ambiguous_returns,
     };
-    let ts_root = unsafe { tree_sitter::Node::from_raw(node.raw.0) };
+    let ts_root = node.tree.arena().node(node.raw.0);
     walk.scan(ts_root, None, false, 0, &out)
 }

@@ -597,6 +597,9 @@ def test_rows_written_with_the_old_identity_are_replaced(tmp_path, monkeypatch, 
                 GraphStore, '_plan_file_identities',
                 lambda self, file_path, nodes: [self._make_qualified(n) for n in nodes],
             )
+            # The native store (CRG_FAST_ENGINE) plans identities itself.
+            legacy.setattr(GraphStore, '_fresh_store', lambda self: None)
+            legacy.setattr(GraphStore, '_native_replace', lambda self, *args: False)
             full_build(tmp_path, store)
         old = {n.qualified_name for n in store.get_nodes_by_file(m) if n.kind == 'Function'}
         assert old == {f'{m}::Same.run', f'{m}::Same.helper'}
