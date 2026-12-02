@@ -1401,15 +1401,26 @@ class GraphStore:
         instead of copying each one. The store can stay open afterwards (watch
         mode, the MCP server), so the pages and the mapping are released when
         the build ends.
+
+        Automatic WAL checkpoints are off for the same span. Each large commit
+        otherwise copied the WAL into the database and synced it, rewriting
+        pages the next pass changes again. The next commit after the build, or
+        closing the store, checkpoints once, and a fast full build truncates
+        the WAL itself.
         """
         previous = int(self._conn.execute("PRAGMA cache_size").fetchone()[0])
         row = self._conn.execute("PRAGMA mmap_size").fetchone()
         previous_mmap = int(row[0]) if row is not None else 0
         self._conn.execute(f"PRAGMA cache_size=-{BUILD_CACHE_KIB}")
         self._conn.execute(f"PRAGMA mmap_size={max(previous_mmap, BUILD_MMAP_BYTES)}")
+        previous_checkpoint = int(
+            self._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+        )
+        self._conn.execute("PRAGMA wal_autocheckpoint=0")
         try:
             yield
         finally:
+            self._conn.execute(f"PRAGMA wal_autocheckpoint={previous_checkpoint}")
             self._conn.execute(f"PRAGMA cache_size={previous}")
             self._conn.execute(f"PRAGMA mmap_size={previous_mmap}")
             self._conn.execute("PRAGMA shrink_memory")
