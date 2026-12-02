@@ -740,6 +740,10 @@ _CALLS_SQL = (
 _CALLS_ORDERS = {
     "SEARCH edges USING COVERING INDEX idx_edges_composite (kind=?)":
         "target_qualified, file_path, line, id",
+    # Without the composite index (fast engine) load_flow_adjacency sorts its
+    # read into the composite index's order, so the flows stay the same.
+    "SEARCH edges USING INDEX idx_edges_kind_target_resolution (kind=?)":
+        "target_qualified, file_path, line, id",
     "SCAN edges": "id",
 }
 

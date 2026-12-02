@@ -513,7 +513,6 @@ CREATE TABLE IF NOT EXISTS metadata (
 CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file_path);
 CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind);
 CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
-CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
 CREATE INDEX IF NOT EXISTS idx_edges_target_kind ON edges(target_qualified, kind);
 CREATE INDEX IF NOT EXISTS idx_edges_source_kind ON edges(source_qualified, kind);
 CREATE INDEX IF NOT EXISTS idx_edges_file ON edges(file_path);
@@ -1111,6 +1110,20 @@ def discard_corrupt_database(db_path: str | Path) -> bool:
     return removed
 
 
+#: Edge indexes a fast-engine graph does without (see GraphStore._init_schema).
+LEAN_DROPPED_EDGE_INDEXES = ("idx_edges_kind", "idx_edges_composite")
+EDGES_KIND_INDEX_SQL = "CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind)"
+#: GraphStore.trim_free_pages leaves fewer free pages than this alone.
+FREE_PAGES_MIN = 256
+
+
+def _lean_graph() -> bool:
+    """Whether this graph keeps the smaller fast-engine index set."""
+    from .parser import fast_engine_enabled
+
+    return fast_engine_enabled()
+
+
 # Page cache for builds and updates, in KiB (see GraphStore.build_cache).
 BUILD_CACHE_KIB = 100 * 1024
 
@@ -1157,6 +1170,12 @@ class GraphStore:
                 )
             conn.row_factory = sqlite3.Row
             if not self.read_only:
+                if _lean_graph() and int(
+                    conn.execute("PRAGMA page_count").fetchone()[0]
+                ) == 0:
+                    # Only an empty file takes it, and only before WAL: a new
+                    # graph hands the pages an update frees back to the file.
+                    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
                 conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA cache_size=-2000")
@@ -1304,6 +1323,14 @@ class GraphStore:
 
     def _init_schema(self) -> None:
         self._conn.executescript(_SCHEMA_SQL)
+        if _lean_graph():
+            # idx_edges_kind_target_resolution leads with kind, so the planner
+            # takes it for every kind filter; idx_edges_source_kind serves the
+            # edge dedup lookup the composite index served.
+            for name in LEAN_DROPPED_EDGE_INDEXES:
+                self._conn.execute(f'DROP INDEX IF EXISTS "{name}"')  # nosec B608
+        else:
+            self._conn.execute(EDGES_KIND_INDEX_SQL)
         self._conn.commit()
 
     def _restore_edge_indexes(self) -> None:
@@ -1321,15 +1348,24 @@ class GraphStore:
             )
         }
         restored = False
+        lean = _lean_graph()
+        dropped = False
         for name, sql in (
             ("idx_edges_composite", EDGES_COMPOSITE_INDEX_SQL),
             ("idx_edges_kind_target_resolution", EDGES_TARGET_RESOLUTION_INDEX_SQL),
         ):
+            if lean and name in LEAN_DROPPED_EDGE_INDEXES:
+                if name in present:
+                    # Migration v8 makes it on a new graph; this graph goes without.
+                    self._conn.execute(f'DROP INDEX IF EXISTS "{name}"')  # nosec B608
+                    dropped = True
+                continue
             if name not in present:
                 self._conn.execute(sql)
                 restored = True
-        if restored:
+        if restored or dropped:
             self._conn.commit()
+        if restored:
             logger.warning("Restored edge indexes an interrupted build left out")
 
     def _invalidate_cache(self) -> None:
@@ -1365,6 +1401,36 @@ class GraphStore:
         except sqlite3.Error:
             pass
         release_os_memory()
+
+    def trim_free_pages(self) -> int:
+        """Give the file's free pages back to the disk; returns the pages freed.
+
+        SQLite keeps the pages that deleted rows leave behind, so every update
+        that rewrites files grew the graph. A graph made with
+        ``auto_vacuum=INCREMENTAL`` releases them in place; an older one is
+        switched to it by one VACUUM, after which the cheap path applies. Runs
+        only when the free pages are a real share of the file.
+        """
+        if self.read_only:
+            return 0
+        conn = self._conn
+        if conn.in_transaction:
+            conn.commit()
+        free = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+        pages = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        if free < FREE_PAGES_MIN or free * 10 < pages:
+            return 0
+        try:
+            if int(conn.execute("PRAGMA auto_vacuum").fetchone()[0]) == 2:
+                conn.execute("PRAGMA incremental_vacuum").fetchall()
+            else:
+                conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                conn.execute("VACUUM")
+        except sqlite3.OperationalError as exc:
+            logger.warning("Could not release the graph's free pages: %s", exc)
+            return 0
+        self.truncate_wal()
+        return free
 
     def truncate_wal(self) -> bool:
         """Checkpoint the whole WAL into the database and truncate it, without waiting.
@@ -7166,10 +7232,15 @@ class GraphStore:
 
         calls_out: dict[str, list[str]] = {}
         has_tested_by: set[str] = set()
-        for row in self._conn.execute(
+        calls_sql = (
             "SELECT kind, source_qualified, target_qualified FROM edges "
             "WHERE kind IN ('CALLS', 'TESTED_BY')"
-        ):
+        )
+        if _lean_graph():
+            # The order idx_edges_composite listed them in, which a lean
+            # graph does not keep; flows.py reads each caller in this order.
+            calls_sql += " ORDER BY kind, source_qualified, target_qualified, file_path, line, id"
+        for row in self._conn.execute(calls_sql):
             kind, src, tgt = row["kind"], row["source_qualified"], row["target_qualified"]
             if kind == "CALLS":
                 calls_out.setdefault(src, []).append(tgt)
