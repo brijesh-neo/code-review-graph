@@ -21173,6 +21173,45 @@ class CodeParser:
 
         return not _should_ignore(relative, patterns)
 
+    # Languages whose imports go through the workspace and npm alias resolvers.
+    _PACKAGE_IMPORT_LANGUAGES = frozenset({"javascript", "typescript", "tsx", "vue", "svelte"})
+
+    def worker_setup(self, rel_paths: list[str]) -> dict[str, Any]:
+        """What each parse worker of this repository would compute alike at its start.
+
+        The ignore patterns, and for JS/TS-like files the root workspace and
+        the local package index. A worker takes them with
+        :meth:`seed_worker_setup` instead of walking the repository itself.
+        Each value is what the worker's own lookup returns for the same files.
+        """
+        root = self._repo_root
+        if root is None:
+            return {}
+        setup: dict[str, Any] = {
+            "root": str(root),
+            "ignore": {str(root): self._ignore_patterns(root)},
+        }
+        packages = any(
+            self._extension_map.get(Path(rel).suffix.lower()) in self._PACKAGE_IMPORT_LANGUAGES
+            for rel in rel_paths
+        )
+        if packages:
+            setup["workspace"] = self._workspace_resolver.root_workspace()
+            setup["packages"] = self._npm_alias_resolver.local_package_roots()
+        return setup
+
+    def seed_worker_setup(self, setup: dict[str, Any]) -> None:
+        """Take :meth:`worker_setup` results computed for this same repository."""
+        if not setup or setup.get("root") != str(self._repo_root):
+            return
+        for key, patterns in setup.get("ignore", {}).items():
+            self._ignore_patterns_cache.setdefault(key, patterns)
+        workspace = setup.get("workspace")
+        if workspace is not None:
+            self._workspace_resolver.seed_root_workspace(*workspace)
+        if "packages" in setup:
+            self._npm_alias_resolver.seed_local_package_roots(setup["packages"])
+
     def _ignore_patterns(self, boundary: Path) -> Optional[list[str]]:
         """The ignore patterns in force under *boundary*, or ``None``."""
         key = str(boundary)

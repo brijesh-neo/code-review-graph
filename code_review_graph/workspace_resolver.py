@@ -192,6 +192,25 @@ class WorkspaceResolver:
     # Workspace discovery
     # ------------------------------------------------------------------
 
+    def root_workspace(self) -> Optional[tuple[str, Optional[_Workspace]]]:
+        """``(key, workspace)`` the repository root resolves to, for another resolver.
+
+        A parse worker seeds it with :meth:`seed_root_workspace` instead of
+        reading every member manifest again. None without a repository root.
+        """
+        if self._repo_root is None:
+            return None
+        self._find_workspace(self._repo_root)
+        key = str(self._repo_root)
+        if key not in self._dir_cache:
+            return None
+        return key, self._dir_cache[key]
+
+    def seed_root_workspace(self, key: str, workspace: Optional[_Workspace]) -> None:
+        """Take :meth:`root_workspace` from a resolver of the same repository."""
+        if self._repo_root is not None and key == str(self._repo_root):
+            self._dir_cache.setdefault(key, workspace)
+
     def _workspace_for(self, raw_dir: str) -> Optional[_Workspace]:
         """The workspace enclosing *raw_dir*, cached on the unresolved spelling."""
         if raw_dir not in self._raw_dir_cache:
