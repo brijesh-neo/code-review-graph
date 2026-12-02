@@ -248,12 +248,33 @@ fn is_absolute_path(path: &str) -> R<bool> {
         return Ok(true);
     }
     if path.starts_with('\\') {
-        // A UNC share or a rooted path: not worth spelling out here.
-        return Err(Fail::Back);
+        // A UNC share or a rooted path: Python's answer changes between
+        // versions (3.12 and 3.13 differ), so ask the running interpreter.
+        // Rare enough that the round trip costs nothing.
+        return python_is_absolute(path);
     }
     let mut chars = path.chars();
     let (_, second, third) = (chars.next(), chars.next(), chars.next());
     Ok(second == Some(':') && matches!(third, Some('\\' | '/')))
+}
+
+/// `is_absolute_path` as the running Python's `pathlib` answers it.
+fn python_is_absolute(path: &str) -> R<bool> {
+    Python::attach(|py| -> PyResult<bool> {
+        let pathlib = py.import("pathlib")?;
+        for class in ["PurePosixPath", "PureWindowsPath"] {
+            let absolute = pathlib
+                .getattr(class)?
+                .call1((path,))?
+                .call_method0("is_absolute")?
+                .is_truthy()?;
+            if absolute {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .map_err(|_| Fail::Back)
 }
 
 /// `_parent_dir`.
