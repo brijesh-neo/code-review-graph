@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -1712,9 +1713,34 @@ def _find_content_mismatches(
     current_hashes: dict[str, str] = {}
     text_files: set[str] = set()
 
-    for stored_path, stored_hash in store.get_file_hashes().items():
-        if only is not None and stored_path not in only:
-            continue
+    stored = store.get_file_hashes()
+    if only is not None:
+        stored = {p: h for p, h in stored.items() if p in only}
+    native = _native_hash_files()
+    if native is not None and len(stored) >= _NATIVE_DISCOVERY_MIN:
+        staged: list[tuple[str, str, str, str]] = []
+        for stored_path, stored_hash in stored.items():
+            path = Path(stored_path)
+            if not path.is_absolute():
+                path = repo_root / path
+            try:
+                relative_path = _relative_posix(path, repo_root)
+            except ValueError:
+                continue
+            staged.append((stored_path, stored_hash, relative_path, str(path)))
+        answers = native([full for *_, full in staged], _NATIVE_DISCOVERY_THREADS)
+        for (stored_path, stored_hash, relative_path, _full), answer in zip(staged, answers):
+            if answer is None:
+                continue
+            current_hash, is_text = answer
+            current_hashes[relative_path] = current_hash
+            if is_text:
+                text_files.add(stored_path)
+            if current_hash != stored_hash:
+                mismatched_files.append(relative_path)
+        return mismatched_files, current_hashes, text_files
+
+    for stored_path, stored_hash in stored.items():
         path = Path(stored_path)
         if not path.is_absolute():
             path = repo_root / path
@@ -2454,6 +2480,19 @@ def _candidate_path(repo_root: Path, rel_path: str, ignore_patterns: list[str]) 
     return full_path
 
 
+def _native_hash_files() -> Any:
+    """The native engine's threaded read-and-hash, or ``None`` when it is off."""
+    from .parser import fast_engine_enabled
+
+    if not fast_engine_enabled():
+        return None
+    try:
+        import crg_fast
+    except ImportError:
+        return None
+    return getattr(crg_fast, "hash_files", None)
+
+
 def _native_regular_text_files() -> Any:
     """The native engine's threaded file check, or ``None`` when it is off."""
     from .parser import fast_engine_enabled
@@ -2955,6 +2994,37 @@ def path_within_repo(
     return normalize_file_path(lexical) in set(followed)
 
 
+def _plain_relative(rel_path: str) -> bool:
+    """Whether ``os.path.normpath`` leaves the POSIX relative path as it is."""
+    return bool(rel_path) and not rel_path.startswith("/") and all(
+        part not in ("", ".", "..") for part in rel_path.split("/")
+    )
+
+
+def _linked_directory(root: str, directory: str, seen: dict[str, bool]) -> bool:
+    """Whether *directory* (POSIX, relative to *root*) or an ancestor is a link.
+
+    :func:`_outside_or_below_symlink` for a plain relative file path, with
+    each directory's answer kept in *seen* so siblings share their parents'.
+    """
+    known = seen.get(directory)
+    if known is not None:
+        return known
+    answer = _linked_directory(root, os.path.dirname(directory), seen) or os.path.islink(
+        f"{root}/{directory}"
+    )
+    seen[directory] = answer
+    return answer
+
+
+def _regular_not_link(path: Path) -> bool:
+    """``path.is_file() and not path.is_symlink()`` with one ``lstat``."""
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
 def _outside_or_below_symlink(repo_root: Path, rel_path: str) -> bool:
     """Whether *rel_path* leaves the repository or goes through a symlink."""
     candidate = Path(os.path.normpath(repo_root / rel_path))
@@ -3049,23 +3119,32 @@ def _reconcile_stale_files(
         # out: the same rule ``incremental_update`` applies to changed files.
         followed = _load_followed_files(store)
         linked_parents: dict[str, bool] = {}
+        linked_dirs: dict[str, bool] = {"": False}
+        root_text = str(repo_root)
+        posix = os.name == "posix"
+        # The memoised link check spells paths as the root and the relative
+        # path joined; it stands in only where normpath changes neither.
+        plain_root = posix and os.path.normpath(root_text) == root_text
         for stored_file in stored_files:
             path = Path(stored_file)
             try:
                 relative = (
-                    _relative_posix(path, repo_root) if os.name == "posix"
+                    _relative_posix(path, repo_root) if posix
                     else str(path.relative_to(repo_root))
                 )
             except ValueError:
                 continue
             parent = os.path.dirname(relative)
             if parent not in linked_parents:
-                linked_parents[parent] = _outside_or_below_symlink(repo_root, relative)
+                linked_parents[parent] = (
+                    _linked_directory(root_text, parent, linked_dirs)
+                    if plain_root and _plain_relative(relative)
+                    else _outside_or_below_symlink(repo_root, relative)
+                )
             if linked_parents[parent] and stored_file not in followed:
                 continue
             if (
-                path.is_file()
-                and not path.is_symlink()
+                _regular_not_link(path)
                 and not _should_ignore(relative, ignore_patterns)
                 and parser.detect_language(path) is not None
                 and (
