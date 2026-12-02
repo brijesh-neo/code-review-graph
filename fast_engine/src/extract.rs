@@ -258,7 +258,35 @@ impl<'py, 'a> Walk<'py, 'a> {
             {
                 continue;
             }
-            if plan.function_types.contains(kind)
+            if plan.javascript && plan.function_types.contains(kind) {
+                match self.js_function(child, &node, cx, depth, plan)? {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => {
+                        if self
+                            .method(
+                                intern!(py, "_extract_functions"),
+                                vec![
+                                    node()?,
+                                    cx.source.clone(),
+                                    cx.language.clone(),
+                                    cx.file_path.clone(),
+                                    cx.nodes.clone(),
+                                    cx.edges.clone(),
+                                    cx.enclosing_class.clone(),
+                                    cx.import_map.clone(),
+                                    cx.defined_names.clone(),
+                                    depth_obj.clone(),
+                                    cx.enclosing_func.clone(),
+                                ],
+                            )?
+                            .is_truthy()?
+                        {
+                            continue;
+                        }
+                    }
+                }
+            } else if plan.function_types.contains(kind)
                 && self
                     .method(
                         intern!(py, "_extract_functions"),
@@ -728,6 +756,175 @@ impl<'py, 'a> Walk<'py, 'a> {
             cx.edges.call_method1(intern!(py, "append"), (edge,))?;
         }
         Ok(())
+    }
+    /// The language is a `languages.toml` one (its names and calls differ).
+    fn js_custom(&self, cx: &Context<'py>) -> PyResult<bool> {
+        if let Some(custom) = cx.js.custom.get() {
+            return Ok(*custom);
+        }
+        let customs = self.callbacks.getattr(intern!(self.py, "_custom_languages"))?;
+        let custom = customs.contains(cx.language.clone())?;
+        Ok(*cx.js.custom.get_or_init(|| custom))
+    }
+    fn prev_sibling(node: TsNode<'a>) -> Option<TsNode<'a>> {
+        let parent = node.parent()?;
+        let mut prev = None;
+        for i in 0..parent.child_count() {
+            let ch = parent.child(i)?;
+            if ch.id() == node.id() {
+                return prev;
+            }
+            prev = Some(ch);
+        }
+        None
+    }
+    /// Whether `_preceding_doc_comment` finds any comment sibling to read.
+    fn js_has_doc_comment(node: TsNode<'a>) -> bool {
+        let mut anchor = node;
+        while let Some(parent) = anchor.parent() {
+            if !matches!(parent.kind(), "export_statement" | "template_declaration") {
+                break;
+            }
+            anchor = parent;
+        }
+        let mut current_line = anchor.start_position().row as i64;
+        let mut sibling = Self::prev_sibling(anchor);
+        while let Some(sib) = sibling {
+            if (sib.end_position().row as i64) < current_line - 1 {
+                return false;
+            }
+            match sib.kind() {
+                "attribute_item" | "decorator" => {
+                    current_line = sib.start_position().row as i64;
+                    sibling = Self::prev_sibling(sib);
+                }
+                "comment" | "block_comment" | "line_comment" | "doc_comment" => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+    /// `_extract_functions` for JavaScript and TypeScript. `None` hands the
+    /// node back to Python (custom languages, decorators, test-runner names).
+    fn js_function(
+        &self,
+        child: TsNode<'a>,
+        node: &dyn Fn() -> PyResult<Bound<'py, PyAny>>,
+        cx: &Context<'py>,
+        depth: usize,
+        plan: &ExtractPlan,
+    ) -> PyResult<Option<bool>> {
+        let py = self.py;
+        if self.js_custom(cx)? {
+            return Ok(None);
+        }
+        let children = Self::children(child);
+        if children.iter().any(|c| c.kind() == "modifiers")
+            || child.parent().is_some_and(|p| p.kind() == "decorated_definition")
+        {
+            return Ok(None);
+        }
+        let Some(name_node) = children.iter().find(|c| {
+            matches!(
+                c.kind(),
+                "identifier"
+                    | "name"
+                    | "type_identifier"
+                    | "property_identifier"
+                    | "simple_identifier"
+                    | "constant"
+                    | "field_identifier"
+            )
+        }) else {
+            return Ok(Some(false));
+        };
+        let name = self.text(*name_node);
+        if name.is_empty() {
+            return Ok(Some(false));
+        }
+        if TEST_RUNNER_NAMES.contains(&name.as_str()) {
+            return Ok(None);
+        }
+        let is_test = name.starts_with("test_")
+            || name.starts_with("Test")
+            || name.ends_with("_test")
+            || name.contains(".test.")
+            || name.contains(".spec.")
+            || name.ends_with("_spec");
+        let class: Option<String> = if cx.enclosing_class.is_truthy()? {
+            Some(cx.enclosing_class.extract()?)
+        } else {
+            None
+        };
+        let qualified = self.js_qualify(cx, &name, class.as_deref())?;
+        let params = children
+            .iter()
+            .find(|c| {
+                matches!(
+                    c.kind(),
+                    "parameters" | "formal_parameters" | "parameter_list" | "formal_parameter_list"
+                )
+            })
+            .map(|c| self.text(*c));
+        let ret_type = children
+            .iter()
+            .find(|c| {
+                matches!(c.kind(), "type" | "return_type" | "type_annotation" | "return_type_definition")
+            })
+            .map(|c| self.text(*c));
+        let extra = PyDict::new(py);
+        if child.kind() == "abstract_method_signature" {
+            extra.set_item(intern!(py, "abstract"), true)?;
+        }
+        if Self::js_has_doc_comment(child) {
+            let doc = self.callbacks.call_method1(
+                intern!(py, "_get_docstring_summary"),
+                (node()?, cx.language.clone()),
+            )?;
+            if doc.is_truthy()? {
+                extra.set_item(intern!(py, "docstring"), doc)?;
+            }
+        }
+        let line = child.start_position().row + 1;
+        let node_info = parser_attr(py, &NODE_INFO, "code_review_graph.parser", "NodeInfo")?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item(intern!(py, "kind"), if is_test { "Test" } else { "Function" })?;
+        kwargs.set_item(intern!(py, "name"), &name)?;
+        kwargs.set_item(intern!(py, "file_path"), cx.file_path.clone())?;
+        kwargs.set_item(intern!(py, "line_start"), line)?;
+        kwargs.set_item(intern!(py, "line_end"), child.end_position().row + 1)?;
+        kwargs.set_item(intern!(py, "language"), cx.language.clone())?;
+        kwargs.set_item(intern!(py, "parent_name"), cx.enclosing_class.clone())?;
+        kwargs.set_item(intern!(py, "params"), params)?;
+        kwargs.set_item(intern!(py, "return_type"), ret_type)?;
+        kwargs.set_item(intern!(py, "modifiers"), py.None())?;
+        kwargs.set_item(intern!(py, "is_test"), is_test)?;
+        kwargs.set_item(intern!(py, "extra"), extra)?;
+        kwargs.set_item(intern!(py, "identity_name"), &name)?;
+        let info = node_info.call((), Some(&kwargs))?;
+        cx.nodes.call_method1(intern!(py, "append"), (info,))?;
+        let container = match &class {
+            Some(class) => PyString::new(py, &self.js_qualify(cx, class, None)?).into_any(),
+            None => cx.file_path.clone(),
+        };
+        let edge_info = parser_attr(py, &EDGE_INFO, "code_review_graph.parser", "EdgeInfo")?;
+        let edge = edge_info.call1((intern!(py, "CONTAINS"), container, qualified, cx.file_path.clone(), line))?;
+        cx.edges.call_method1(intern!(py, "append"), (edge,))?;
+        let inner = Context {
+            source: cx.source.clone(),
+            language: cx.language.clone(),
+            file_path: cx.file_path.clone(),
+            nodes: cx.nodes.clone(),
+            edges: cx.edges.clone(),
+            enclosing_class: cx.enclosing_class.clone(),
+            enclosing_func: PyString::new(py, &name).into_any(),
+            import_map: cx.import_map.clone(),
+            defined_names: cx.defined_names.clone(),
+            go_receiver_bindings: py.None().into_bound(py),
+            js: cx.js.clone(),
+        };
+        self.extract_walk(child, depth + 1, plan, &inner)?;
+        Ok(Some(true))
     }
     fn js_call(
         &self,
