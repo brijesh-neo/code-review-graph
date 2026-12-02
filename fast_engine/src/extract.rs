@@ -6,11 +6,13 @@
 //! legacy method, called on the same nodes, in the same order, with the same
 //! arguments as the Python loop calls it.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyDict, PyFrozenSet, PyString, PyTuple};
 
 use crate::Node;
 use crate::python_receivers::Walk;
@@ -68,7 +70,60 @@ struct Context<'py> {
     import_map: Bound<'py, PyAny>,
     defined_names: Bound<'py, PyAny>,
     go_receiver_bindings: Bound<'py, PyAny>,
+    /// Per-walk facts the native JS/TS call handler reads on first use.
+    js: JsFacts,
 }
+
+#[derive(Default)]
+struct JsFacts {
+    /// `normalize_file_path(file_path)`, the path half of `_qualify`.
+    qualified_path: OnceCell<String>,
+    /// `parser._is_test_path(file_path)`: test files keep the Python handler.
+    test_path: OnceCell<bool>,
+    /// The language is a `languages.toml` one, whose call names differ.
+    custom: OnceCell<bool>,
+}
+
+/// What the native JS/TS call handler did with one call node.
+enum CallOutcome {
+    /// `_extract_calls` would have returned True: skip the subtree.
+    Skip,
+    /// Handled, or nothing to emit: go on with the other extractors.
+    Continue,
+    /// A case only the Python handler covers.
+    Delegate,
+}
+
+static EDGE_INFO: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static NORMALIZE_FILE_PATH: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+fn parser_attr<'py>(
+    py: Python<'py>,
+    cell: &PyOnceLock<Py<PyAny>>,
+    module: &str,
+    name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    Ok(cell
+        .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+            Ok(py.import(module)?.getattr(name)?.unbind())
+        })?
+        .bind(py)
+        .clone())
+}
+
+/// Identifier kinds `_get_call_name` takes as a member call's method name.
+const CALL_NAME_LEAVES: [&str; 5] =
+    ["identifier", "property_identifier", "field_identifier", "field_name", "simple_identifier"];
+/// Member-access kinds `_get_call_name` reads the rightmost name of.
+const CALL_NAME_MEMBERS: [&str; 7] = [
+    "attribute",
+    "member_expression",
+    "field_expression",
+    "selector_expression",
+    "navigation_expression",
+    "member_access_expression",
+    "conditional_access_expression",
+];
 
 impl<'py, 'a> Walk<'py, 'a> {
     fn method(
@@ -223,10 +278,24 @@ impl<'py, 'a> Walk<'py, 'a> {
                 continue;
             }
             if plan.call_types.contains(kind) {
-                let mut args = scoped(node()?);
-                args.push(cx.go_receiver_bindings.clone());
-                if self.method(intern!(py, "_extract_calls"), args)?.is_truthy()? {
-                    continue;
+                if plan.javascript {
+                    match self.js_call(child, cx)? {
+                        CallOutcome::Skip => continue,
+                        CallOutcome::Continue => {}
+                        CallOutcome::Delegate => {
+                            let mut args = scoped(node()?);
+                            args.push(cx.go_receiver_bindings.clone());
+                            if self.method(intern!(py, "_extract_calls"), args)?.is_truthy()? {
+                                continue;
+                            }
+                        }
+                    }
+                } else {
+                    let mut args = scoped(node()?);
+                    args.push(cx.go_receiver_bindings.clone());
+                    if self.method(intern!(py, "_extract_calls"), args)?.is_truthy()? {
+                        continue;
+                    }
                 }
             }
             let referenced = |node: Bound<'py, PyAny>| {
@@ -273,6 +342,253 @@ impl<'py, 'a> Walk<'py, 'a> {
         }
         Ok(())
     }
+    /// `_is_in_static_dead_guard` for JS/TS: the node sits in the
+    /// consequence of an `if (false)` / `if (0)`.
+    fn js_dead_guard(&self, node: TsNode<'a>) -> bool {
+        let mut child = node;
+        while let Some(parent) = child.parent() {
+            if parent.kind() == "if_statement" {
+                if let (Some(cond), Some(cons)) = (parent.field("condition"), parent.field("consequence")) {
+                    if cons.byte_range() == child.byte_range() && self.statically_false(cond) {
+                        return true;
+                    }
+                }
+            }
+            child = parent;
+        }
+        false
+    }
+
+    fn statically_false(&self, cond: TsNode<'a>) -> bool {
+        match cond.kind() {
+            "parenthesized_expression" => {
+                let mut cursor = cond.walk();
+                let first = cond.named_children(&mut cursor).next();
+                first.is_some_and(|inner| self.statically_false(inner))
+            }
+            "false" => true,
+            "number" => self.raw_text(cond) == b"0",
+            _ => false,
+        }
+    }
+
+    /// `_get_call_name` for a JS/TS call or `new` expression (no custom
+    /// language), "" read as no name.
+    fn js_call_name(&self, call: TsNode<'a>) -> Option<String> {
+        let first = call.child(0)?;
+        let kind = first.kind();
+        let name = if matches!(kind, "identifier" | "simple_identifier" | "function") {
+            self.text(first)
+        } else if CALL_NAME_MEMBERS.contains(&kind) {
+            let children = Self::children(first);
+            let mut found = None;
+            for child in children.iter().rev() {
+                let k = child.kind();
+                if CALL_NAME_LEAVES.contains(&k) {
+                    found = Some(self.text(*child));
+                    break;
+                }
+                if k == "navigation_suffix" {
+                    if let Some(sub) =
+                        Self::children(*child).into_iter().find(|s| s.kind() == "simple_identifier")
+                    {
+                        found = Some(self.text(sub));
+                        break;
+                    }
+                }
+                if k == "member_binding_expression" {
+                    if let Some(sub) =
+                        Self::children(*child).into_iter().find(|s| s.kind() == "identifier")
+                    {
+                        found = Some(self.text(sub));
+                        break;
+                    }
+                }
+            }
+            found.unwrap_or_else(|| self.text(first))
+        } else if matches!(
+            kind,
+            "scoped_identifier" | "qualified_identifier" | "qualified_name" | "namespace_operator"
+        ) {
+            self.text(first)
+        } else {
+            return None;
+        };
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// The callee `_get_js_member_call_name` and
+    /// `_get_member_call_receiver_method` read.
+    fn js_callee(call: TsNode<'a>) -> Option<TsNode<'a>> {
+        call.field("function").or_else(|| call.child(0))
+    }
+
+    /// `_get_js_static_member_path`.
+    fn js_static_member_path(&self, node: TsNode<'a>) -> Option<String> {
+        if node.kind() != "member_expression" {
+            return None;
+        }
+        let text = self.raw_text(node);
+        if text.is_empty() || text.contains(&b'[') || text.contains(&b'\n') {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let mut current = node;
+        while current.kind() == "member_expression" {
+            let object = current.field("object")?;
+            let property = current.field("property")?;
+            if !matches!(property.kind(), "identifier" | "property_identifier") {
+                return None;
+            }
+            parts.push(self.text(property));
+            current = object;
+        }
+        if !matches!(current.kind(), "identifier" | "this") {
+            return None;
+        }
+        parts.push(self.text(current));
+        parts.reverse();
+        Some(parts.join("."))
+    }
+
+    /// The generic branch of `_get_member_call_receiver_method`.
+    fn js_receiver_method(&self, call: TsNode<'a>) -> (Option<String>, Option<String>) {
+        let Some(callee) = Self::js_callee(call) else { return (None, None) };
+        if !matches!(callee.kind(), "attribute" | "member_expression") {
+            return (None, None);
+        }
+        let object = callee.field("object");
+        let property = callee.field("attribute").or_else(|| callee.field("property"));
+        let (Some(object), Some(property)) = (object, property) else { return (None, None) };
+        let method = Some(self.text(property));
+        if matches!(object.kind(), "identifier" | "simple_identifier" | "self" | "this") {
+            return (Some(self.text(object)), method);
+        }
+        if matches!(object.kind(), "attribute" | "member_expression") {
+            let root = object.field("object");
+            let field = object.field("attribute").or_else(|| object.field("property"));
+            if let (Some(root), Some(field)) = (root, field) {
+                if matches!(root.kind(), "identifier" | "self" | "this")
+                    && matches!(self.raw_text(root), b"self" | b"this")
+                {
+                    return (Some(self.text(field)), method);
+                }
+            }
+        }
+        (None, method)
+    }
+
+    fn js_qualify(&self, cx: &Context<'py>, name: &str, class: Option<&str>) -> PyResult<String> {
+        let path = match cx.js.qualified_path.get() {
+            Some(path) => path,
+            None => {
+                let normalize = parser_attr(
+                    self.py,
+                    &NORMALIZE_FILE_PATH,
+                    "code_review_graph.constants",
+                    "normalize_file_path",
+                )?;
+                let path: String = normalize.call1((cx.file_path.clone(),))?.extract()?;
+                cx.js.qualified_path.get_or_init(|| path)
+            }
+        };
+        Ok(match class {
+            Some(class) => format!("{path}::{class}.{name}"),
+            None => format!("{path}::{name}"),
+        })
+    }
+
+    /// `_extract_calls` for JavaScript and TypeScript outside test files:
+    /// the same edge, built here instead of in the Python method.
+    fn js_call(&self, call: TsNode<'a>, cx: &Context<'py>) -> PyResult<CallOutcome> {
+        let py = self.py;
+        if self.js_dead_guard(call) {
+            return Ok(CallOutcome::Skip);
+        }
+        let Some(mut call_name) = self.js_call_name(call) else {
+            let custom = match cx.js.custom.get() {
+                Some(custom) => *custom,
+                None => {
+                    let customs = self.callbacks.getattr(intern!(py, "_custom_languages"))?;
+                    let custom = customs.contains(cx.language.clone())?;
+                    *cx.js.custom.get_or_init(|| custom)
+                }
+            };
+            return Ok(if custom { CallOutcome::Delegate } else { CallOutcome::Continue });
+        };
+        let test_path = match cx.js.test_path.get() {
+            Some(test) => *test,
+            None => {
+                let test = self
+                    .callbacks
+                    .call_method1(intern!(py, "_is_test_path"), (cx.file_path.clone(),))?
+                    .is_truthy()?;
+                *cx.js.test_path.get_or_init(|| test)
+            }
+        };
+        if test_path {
+            return Ok(CallOutcome::Delegate);
+        }
+        let class: Option<String> = if cx.enclosing_class.is_truthy()? {
+            Some(cx.enclosing_class.extract()?)
+        } else {
+            None
+        };
+        let caller = if cx.enclosing_func.is_truthy()? {
+            let func: String = cx.enclosing_func.extract()?;
+            PyString::new(py, &self.js_qualify(cx, &func, class.as_deref())?).into_any()
+        } else {
+            cx.file_path.clone()
+        };
+        let extra = PyDict::new(py);
+        if let Some(member) = Self::js_callee(call).and_then(|c| self.js_static_member_path(c)) {
+            extra.set_item(intern!(py, "member_call"), member)?;
+        }
+        let (receiver, method) = self.js_receiver_method(call);
+        if let Some(method) = method.filter(|m| !m.is_empty()) {
+            call_name = method;
+        }
+        let receiver = receiver.filter(|r| !r.is_empty());
+        if let Some(receiver) = &receiver {
+            extra.set_item(intern!(py, "receiver"), receiver)?;
+        }
+        let target = match (&receiver, &class) {
+            (Some(r), Some(class)) if matches!(r.as_str(), "self" | "cls" | "this") => {
+                PyString::new(py, &self.js_qualify(cx, &call_name, Some(class))?).into_any()
+            }
+            (Some(_), _) => PyString::new(py, &call_name).into_any(),
+            (None, _) => {
+                let name = PyString::new(py, &call_name);
+                if !cx.defined_names.is_none() && cx.defined_names.contains(&name)? {
+                    PyString::new(py, &self.js_qualify(cx, &call_name, None)?).into_any()
+                } else if !cx.import_map.is_none() && cx.import_map.contains(&name)? {
+                    let defined = if cx.defined_names.is_truthy()? {
+                        cx.defined_names.clone()
+                    } else {
+                        PyFrozenSet::empty(py)?.into_any()
+                    };
+                    self.callbacks.call_method1(
+                        intern!(py, "_resolve_call_target"),
+                        (name, cx.file_path.clone(), cx.language.clone(), cx.import_map.clone(), defined),
+                    )?
+                } else {
+                    name.into_any()
+                }
+            }
+        };
+        let edge_info = parser_attr(py, &EDGE_INFO, "code_review_graph.parser", "EdgeInfo")?;
+        let line = call.start_position().row + 1;
+        let edge = edge_info.call1((
+            intern!(py, "CALLS"),
+            caller,
+            target,
+            cx.file_path.clone(),
+            line,
+            extra,
+        ))?;
+        cx.edges.call_method1(intern!(py, "append"), (edge,))?;
+        Ok(CallOutcome::Continue)
+    }
 }
 
 #[pyfunction]
@@ -310,6 +626,7 @@ pub fn extract_walk<'py>(
         import_map,
         defined_names,
         go_receiver_bindings,
+        js: JsFacts::default(),
     };
     let ts_root = node.tree.arena().node(node.raw.0);
     walk.extract_walk(ts_root, depth, plan.get(), &cx)
