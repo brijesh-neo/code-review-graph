@@ -18,7 +18,7 @@ use libsqlite3_sys as ffi;
 use pyo3::prelude::*;
 
 use crate::communities::{
-    Counts, Node, community_name, extract_keywords, naming_members, read_nodes, round4, to_slug,
+    Counts, NameWords, Node, community_name, extract_keywords, naming_members, read_nodes, round4, to_slug,
 };
 use crate::pathcodec::Paths;
 use crate::resolve::{CodecFields, Fail, HashMap, HashSet, R, Rows, paths_from, run_job};
@@ -62,8 +62,14 @@ fn with_state<T>(id: i64, f: impl FnOnce(&mut State) -> Option<T>) -> Option<T> 
     f(state)
 }
 
-fn read(db: *mut ffi::sqlite3, paths: &Paths, weights: &HashMap<String, f64>, default: f64) -> R<State> {
-    let nodes = read_nodes(db, paths)?;
+fn read(
+    db: *mut ffi::sqlite3,
+    paths: &Paths,
+    weights: &HashMap<String, f64>,
+    default: f64,
+    words: &NameWords,
+) -> R<State> {
+    let nodes = read_nodes(db, paths, words)?;
     let mut by_qn: HashMap<&str, usize> = HashMap::default();
     // names_to_qns: a name held by two nodes maps to nothing.
     let mut by_name: HashMap<&str, Option<usize>> = HashMap::default();
@@ -108,18 +114,22 @@ fn read(db: *mut ffi::sqlite3, paths: &Paths, weights: &HashMap<String, f64>, de
 
 /// Stages reading the graph into a Leiden state. Returns the job token and
 /// the state id; the job returns 0, or -1 when Python must run instead.
+/// *words* is as for `stage_file_communities`.
 #[pyfunction]
+#[pyo3(signature = (weights, default_weight, codec, words=None))]
 pub fn stage_leiden_read(
     weights: Vec<(String, f64)>,
     default_weight: f64,
     codec: CodecFields,
+    words: Option<NameWords>,
 ) -> PyResult<(i64, i64)> {
     let paths = paths_from(codec);
+    let words = words.unwrap_or_default();
     let weights: HashMap<String, f64> = weights.into_iter().collect();
     let id = NEXT_STATE.fetch_add(1, Ordering::Relaxed);
     let token = stage(Box::new(move |db| {
         run_job(|| {
-            let state = read(db, &paths, &weights, default_weight)?;
+            let state = read(db, &paths, &weights, default_weight, &words)?;
             STATES.lock().unwrap().get_or_insert_with(HashMap::default).insert(id, state);
             Ok(0)
         })

@@ -4,9 +4,10 @@
 //! Reads the rows `store.get_all_nodes(exclude_files=True)` and the community
 //! edge query read, restored as the codec's row factory restores them, and
 //! writes the statements `store_communities` runs with the values
-//! `strip_params` strips. Anything Python might treat differently (a
-//! non-ASCII symbol name, whose lowercasing and whitespace rules this does
-//! not copy, or an unexpected column type) hands back before any write.
+//! `strip_params` strips. A non-ASCII symbol name, whose lowercasing and
+//! whitespace rules this does not copy, takes the keywords Python split and
+//! lowered for it (see `communities._non_ascii_keywords`); one Python did
+//! not hand over, or an unexpected column type, hands back before any write.
 
 use std::borrow::Cow;
 use libsqlite3_sys as ffi;
@@ -35,7 +36,12 @@ pub(crate) struct Node {
     pub(crate) file_path: String,
     pub(crate) language: String,
     pub(crate) is_test: bool,
+    /// `_extract_keywords`' words for a non-ASCII name, as Python made them.
+    pub(crate) words: Option<Vec<String>>,
 }
+
+/// Non-ASCII names mapped to their `_extract_keywords` words.
+pub(crate) type NameWords = HashMap<String, Vec<String>>;
 
 impl Node {
     pub(crate) fn is_test_node(&self) -> bool {
@@ -137,11 +143,15 @@ pub(crate) fn to_slug(text: &str) -> String {
     }
 }
 
-/// `_extract_keywords`. Names were checked to be ASCII when read.
+/// `_extract_keywords`. A non-ASCII name carries the words Python made.
 pub(crate) fn extract_keywords(members: &[&Node]) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     for member in members {
         if matches!(member.kind.as_str(), "Function" | "Class" | "Test" | "Type") {
+            if let Some(given) = &member.words {
+                words.extend(given.iter().cloned());
+                continue;
+            }
             for word in split_name(&member.name) {
                 let lower = word.to_ascii_lowercase();
                 if !COMMON_WORDS.contains(&lower.as_str()) && lower.len() > 1 {
@@ -248,7 +258,7 @@ struct Community {
     members: Vec<usize>,
 }
 
-pub(crate) fn read_nodes(db: *mut ffi::sqlite3, paths: &Paths) -> R<Vec<Node>> {
+pub(crate) fn read_nodes(db: *mut ffi::sqlite3, paths: &Paths, given: &NameWords) -> R<Vec<Node>> {
     let rows = Rows::new(db, "SELECT * FROM nodes WHERE kind != 'File'", paths)?;
     let qn_at = rows.column_index("qualified_name")?;
     let kind_at = rows.column_index("kind")?;
@@ -259,9 +269,11 @@ pub(crate) fn read_nodes(db: *mut ffi::sqlite3, paths: &Paths) -> R<Vec<Node>> {
     let mut nodes = Vec::new();
     while rows.step()? {
         let name = rows.req(name_at)?;
-        if !name.is_ascii() {
-            return Err(Fail::Back);
-        }
+        let words = if name.is_ascii() {
+            None
+        } else {
+            Some(given.get(&name).ok_or(Fail::Back)?.clone())
+        };
         nodes.push(Node {
             qualified_name: rows.req(qn_at)?,
             kind: rows.req(kind_at)?,
@@ -269,6 +281,7 @@ pub(crate) fn read_nodes(db: *mut ffi::sqlite3, paths: &Paths) -> R<Vec<Node>> {
             file_path: rows.req(file_at)?,
             language: rows.text(language_at)?.unwrap_or_default(),
             is_test: rows.truthy(test_at)?,
+            words,
         });
     }
     Ok(nodes)
@@ -504,13 +517,19 @@ fn store(db: *mut ffi::sqlite3, paths: &Paths, nodes: &[Node], communities: &[Co
 
 /// Stages file-based community detection and storage. The job returns the
 /// number of communities stored, or -1 having written nothing.
+/// *words* maps non-ASCII names to their keywords; without one such a name
+/// hands back.
 #[pyfunction]
-pub fn stage_file_communities(min_size: i64, codec: CodecFields) -> PyResult<i64> {
+#[pyo3(signature = (min_size, codec, words=None))]
+pub fn stage_file_communities(
+    min_size: i64, codec: CodecFields, words: Option<NameWords>,
+) -> PyResult<i64> {
     let paths = paths_from(codec);
+    let words = words.unwrap_or_default();
     let min_size = min_size.max(0) as usize;
     stage(Box::new(move |db| {
         run_job(|| {
-            let nodes = read_nodes(db, &paths)?;
+            let nodes = read_nodes(db, &paths, &words)?;
             let communities = detect(db, &paths, &nodes, min_size)?;
             store(db, &paths, &nodes, &communities)
         })

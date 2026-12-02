@@ -1276,6 +1276,30 @@ def _leiden_clusters(
     )
 
 
+def _non_ascii_keywords(store: GraphStore) -> dict[str, list[str]]:
+    """:func:`_extract_keywords`' words for each non-ASCII node name.
+
+    The native community passes split and lower ASCII names themselves; for
+    the rest Python's Unicode rules decide, so the words are made here.
+    """
+    rows = store._conn.execute(
+        "SELECT DISTINCT name FROM nodes WHERE kind != 'File' AND name GLOB ?",
+        ("*[^ -~]*",),
+    ).fetchall()
+    words: dict[str, list[str]] = {}
+    for row in rows:
+        name = row[0]
+        if not isinstance(name, str) or name.isascii():
+            continue
+        kept = []
+        for word in _split_name(name):
+            lowered = word.lower()
+            if lowered not in _COMMON_WORDS and len(lowered) > 1:
+                kept.append(lowered)
+        words[name] = kept
+    return words
+
+
 def _native_leiden_store(store: GraphStore, min_size: int) -> int:
     """``store_communities(store, detect_communities(store, min_size))`` with Leiden.
 
@@ -1292,7 +1316,10 @@ def _native_leiden_store(store: GraphStore, min_size: int) -> int:
     stage_read = getattr(crg_fast, "stage_leiden_read", None)
     if stage_read is None or getattr(crg_fast, "stage_leiden_store", None) is None:
         return -1
-    token, state = stage_read(list(EDGE_WEIGHTS.items()), 0.5, store._codec_fields())
+    token, state = stage_read(
+        list(EDGE_WEIGHTS.items()), 0.5, store._codec_fields(),
+        words=_non_ascii_keywords(store),
+    )
     try:
         try:
             row = store._conn.execute("SELECT crg_run(?)", (token,)).fetchone()
@@ -1351,7 +1378,9 @@ def detect_and_store_communities(
         if count >= 0:
             return count
     elif getattr(store, "_native_sql", False):
-        count = store._native_resolver_job("stage_file_communities", min_size)
+        count = store._native_resolver_job(
+            "stage_file_communities", min_size, words=_non_ascii_keywords(store),
+        )
         if count >= 0:
             logger.info(
                 'Tip: pip install "code-review-graph[communities]" for finer communities '
