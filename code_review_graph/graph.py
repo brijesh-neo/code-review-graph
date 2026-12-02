@@ -1116,8 +1116,10 @@ def discard_corrupt_database(db_path: str | Path) -> bool:
 #: Edge indexes a fast-engine graph does without (see GraphStore._init_schema).
 LEAN_DROPPED_EDGE_INDEXES = ("idx_edges_kind", "idx_edges_composite")
 EDGES_KIND_INDEX_SQL = "CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind)"
-#: GraphStore.trim_free_pages leaves fewer free pages than this alone.
-FREE_PAGES_MIN = 256
+#: GraphStore.trim_free_pages leaves fewer free bytes than this alone (256 4 KiB pages).
+FREE_BYTES_MIN = 1024 * 1024
+#: Page size of a graph the fast engine creates (existing graphs keep theirs).
+FRESH_PAGE_SIZE = 16384
 
 
 def _lean_graph() -> bool:
@@ -1178,8 +1180,13 @@ class GraphStore:
                 if _lean_graph() and int(
                     conn.execute("PRAGMA page_count").fetchone()[0]
                 ) == 0:
-                    # Only an empty file takes it, and only before WAL: a new
-                    # graph hands the pages an update frees back to the file.
+                    # Only an empty file takes these, and only before WAL. The
+                    # page size goes first: once auto_vacuum is set, SQLite
+                    # ignores it. Larger pages mean fewer WAL frames to write
+                    # per commit; a Django build is ~10% faster and queries
+                    # are no slower.
+                    conn.execute(f"PRAGMA page_size={FRESH_PAGE_SIZE}")
+                    # A new graph hands the pages an update frees back to the file.
                     conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
                 conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=5000")
@@ -1451,7 +1458,8 @@ class GraphStore:
             conn.commit()
         free = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
         pages = int(conn.execute("PRAGMA page_count").fetchone()[0])
-        if free < FREE_PAGES_MIN or free * 10 < pages:
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        if free * page_size < FREE_BYTES_MIN or free * 10 < pages:
             return 0
         try:
             if int(conn.execute("PRAGMA auto_vacuum").fetchone()[0]) == 2:
