@@ -16,9 +16,9 @@ from pathlib import Path
 import pytest
 
 from code_review_graph import migrations
-from code_review_graph.graph import GraphStore
+from code_review_graph.graph import LEAN_DROPPED_EDGE_INDEXES, GraphStore
 from code_review_graph.migrations import LATEST_VERSION, get_schema_version
-from code_review_graph.parser import EdgeInfo, NodeInfo
+from code_review_graph.parser import EdgeInfo, NodeInfo, fast_engine_enabled
 from code_review_graph.tools import run_postprocess
 
 DROPPED_TABLES = {"community_summaries", "flow_snapshots", "risk_index"}
@@ -36,6 +36,13 @@ KEPT_INDEXES = {
     "idx_edges_composite",
     "idx_edges_kind_target_resolution",
 }
+
+
+def _kept() -> set[str]:
+    """KEPT_INDEXES, less the two a fast-engine graph goes without."""
+    if fast_engine_enabled():
+        return KEPT_INDEXES - set(LEAN_DROPPED_EDGE_INDEXES)
+    return KEPT_INDEXES
 
 
 def _objects(conn: sqlite3.Connection, kind: str) -> set[str]:
@@ -78,7 +85,7 @@ def test_a_new_graph_never_has_them(tmp_path):
         assert not _objects(store._conn, "table") & DROPPED_TABLES
         indexes = _objects(store._conn, "index")
         assert not indexes & DROPPED_INDEXES
-        assert KEPT_INDEXES <= indexes
+        assert _kept() <= indexes
         assert get_schema_version(store._conn) == LATEST_VERSION
 
 
@@ -92,7 +99,7 @@ def test_upgrading_from_v14_drops_them_and_keeps_the_graph(tmp_path):
         assert not _objects(store._conn, "table") & DROPPED_TABLES
         indexes = _objects(store._conn, "index")
         assert not indexes & DROPPED_INDEXES
-        assert KEPT_INDEXES <= indexes
+        assert _kept() <= indexes
         assert get_schema_version(store._conn) == LATEST_VERSION
         assert store.get_node("/repo/a.py::first") is not None
         callers = store.get_edges_by_target("/repo/a.py::second")

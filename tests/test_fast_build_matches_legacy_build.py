@@ -9,6 +9,11 @@ schema text and each table's index list to match. They hold whether or not
 the native ``crg_fast`` module is installed: without it the parser falls back
 to the default engine and only the store and postprocess paths differ.
 
+The one planned difference: a fast graph goes without ``idx_edges_kind`` and
+``idx_edges_composite`` (other indexes serve their queries, and the graph is
+a quarter smaller), so the dumps leave those two out and the index tests
+expect every other one.
+
 They also pin the safety net: a build stopped while the indexes are dropped
 gets them back on the next open, a failing load puts them back at once, and a
 finished build leaves no transaction open and no large WAL behind.
@@ -25,7 +30,7 @@ from pathlib import Path
 
 import pytest
 
-from code_review_graph.graph import GraphStore
+from code_review_graph.graph import LEAN_DROPPED_EDGE_INDEXES, GraphStore
 from code_review_graph.incremental import full_build
 from code_review_graph.tools.build import build_or_update_graph
 
@@ -101,9 +106,10 @@ def _dump(db: Path) -> list[str]:
     conn = sqlite3.connect(db)
     try:
         lines = [
-            "SCHEMA " + sql for (sql,) in conn.execute(
-                "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name"
+            "SCHEMA " + sql for (name, sql) in conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name"
             )
+            if name not in LEAN_DROPPED_EDGE_INDEXES
         ]
         tables = [
             name for (name,) in conn.execute(
@@ -124,10 +130,14 @@ def _dump(db: Path) -> list[str]:
             body = sorted(
                 "\t".join(repr(v) for v in row) for row in rows
                 if not (table == "metadata" and row[0] in _TIME_METADATA)
+                and not (table == "sqlite_stat1" and row[1] in LEAN_DROPPED_EDGE_INDEXES)
             )
             lines.append(f"TABLE {table} {len(body)}")
             lines.extend(body)
-            indexes = conn.execute(f"PRAGMA index_list({table!r})").fetchall()
+            indexes = [
+                tuple(row)[1:] for row in conn.execute(f"PRAGMA index_list({table!r})")
+                if row[1] not in LEAN_DROPPED_EDGE_INDEXES
+            ]
             lines.append(f"INDEXES {table} {indexes}")
         return lines
     finally:
@@ -143,6 +153,11 @@ def _build(repo: Path, monkeypatch: pytest.MonkeyPatch, fast: bool) -> list[str]
     result = build_or_update_graph(full_rebuild=True, repo_root=str(repo))
     assert result["status"] == "ok", result
     return _dump(repo / ".code-review-graph" / "graph.db")
+
+
+def _lean(indexes: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """*indexes* without the two a fast graph goes without."""
+    return [(name, sql) for name, sql in indexes if name not in LEAN_DROPPED_EDGE_INDEXES]
 
 
 def _edge_indexes(db: Path) -> list[tuple[str, str]]:
@@ -164,7 +179,7 @@ def test_fast_build_writes_the_same_graph_as_the_default_build(repo, monkeypatch
     assert fast == legacy
 
 
-def test_fast_build_keeps_every_edge_index(repo, monkeypatch):
+def test_fast_build_keeps_every_edge_index_but_the_lean_ones(repo, monkeypatch):
     _build(repo, monkeypatch, fast=False)
     legacy = _edge_indexes(repo / ".code-review-graph" / "graph.db")
     applied: list[bool] = []
@@ -179,7 +194,7 @@ def test_fast_build_keeps_every_edge_index(repo, monkeypatch):
     monkeypatch.setattr(GraphStore, "bulk_edge_load", spy)
     _build(repo, monkeypatch, fast=True)
     assert applied == [True]
-    assert _edge_indexes(repo / ".code-review-graph" / "graph.db") == legacy
+    assert _edge_indexes(repo / ".code-review-graph" / "graph.db") == _lean(legacy)
     assert {name for name, _sql in legacy} >= {
         "idx_edges_kind", "idx_edges_target_kind", "idx_edges_source_kind",
         "idx_edges_file", "idx_edges_composite", "idx_edges_kind_target_resolution",
@@ -207,7 +222,7 @@ def test_build_stopped_during_the_bulk_load_gets_its_indexes_back(repo, monkeypa
 
     monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     GraphStore(db).close()
-    assert _edge_indexes(db) == expected
+    assert _edge_indexes(db) == _lean(expected)
 
 
 def test_failing_bulk_load_puts_the_indexes_back(repo, monkeypatch):
@@ -228,7 +243,7 @@ def test_failing_bulk_load_puts_the_indexes_back(repo, monkeypatch):
         assert not store._conn.in_transaction
     finally:
         store.close()
-    assert _edge_indexes(db) == expected
+    assert _edge_indexes(db) == _lean(expected)
 
 
 def _rebuild_over(
