@@ -12,6 +12,7 @@ import functools
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
@@ -1432,6 +1433,34 @@ class GraphStore:
             self._conn.execute(f"PRAGMA mmap_size={previous_mmap}")
             self._conn.execute("PRAGMA shrink_memory")
 
+    @contextmanager
+    def first_build_journal(self) -> Iterator[None]:
+        """Write a build over an empty graph with a rollback journal, then go back to WAL.
+
+        In WAL mode every page a build writes goes to the WAL first and is
+        copied into the database by the checkpoint after it: on a large repo
+        that copy took tens of seconds. A rollback journal writes new pages to
+        the database once and journals only pages that already existed, which
+        an empty graph has almost none of. Only the build's own connection may
+        have the file open for the switch; otherwise SQLite keeps WAL and
+        nothing changes. Readers that open the graph during a first build may
+        wait for a commit, as they would for any writer in rollback mode.
+        """
+        switched = False
+        if not self.read_only and not self._conn.in_transaction:
+            try:
+                row = self._conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+                switched = row is not None and str(row[0]).lower() == "delete"
+            except sqlite3.OperationalError as exc:
+                logger.debug("Kept WAL for the first build: %s", exc)
+        try:
+            yield
+        finally:
+            if switched:
+                if self._conn.in_transaction:
+                    self._conn.commit()
+                self._conn.execute("PRAGMA journal_mode=WAL")
+
     def shrink_memory(self, clear_nx_cache: bool = True) -> None:
         """Release cached in-memory structures and shrink SQLite page cache."""
         if clear_nx_cache:
@@ -2382,10 +2411,27 @@ class GraphStore:
                     "AND tbl_name IN ('edges', 'nodes')"
                 )
             }
-            for name, sql in indexes:
-                if name not in present:
-                    self._conn.execute(sql)
+            missing = [sql for name, sql in indexes if name not in present]
+            if missing:
+                with self._sort_threads():
+                    for sql in missing:
+                        self._conn.execute(sql)
             self._conn.commit()
+
+    @contextmanager
+    def _sort_threads(self) -> Iterator[None]:
+        """Let SQLite sort on helper threads while indexes are built in bulk.
+
+        ``CREATE INDEX`` sorts every row; with ``PRAGMA threads`` the sorter
+        runs its merge passes in parallel. The index is the same either way.
+        """
+        previous = int(self._conn.execute("PRAGMA threads").fetchone()[0])
+        wanted = min(8, os.cpu_count() or 1)
+        self._conn.execute(f"PRAGMA threads={int(wanted)}")
+        try:
+            yield
+        finally:
+            self._conn.execute(f"PRAGMA threads={int(previous)}")
 
     def takes_rows_blobs(self) -> bool:
         """Whether :meth:`store_file_batch` stores ``RowsBlob`` rows natively now."""

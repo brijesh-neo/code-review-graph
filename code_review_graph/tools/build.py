@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -632,6 +633,7 @@ def build_or_update_graph(
     if contended is not None:
         return contended
     store = None
+    journal = ExitStack()
     try:
         recovery_reason: str | None = None
         kept_importers: list[str] = []
@@ -670,6 +672,8 @@ def build_or_update_graph(
             recovery_reason = "partial_graph"
 
         previous_state = store.get_metadata(BUILD_STATE_KEY)
+        if full_rebuild and not store.has_nodes():
+            journal.enter_context(store.first_build_journal())
         store.set_metadata(BUILD_STATE_KEY, BUILD_IN_PROGRESS)
 
         if full_rebuild:
@@ -905,6 +909,7 @@ def build_or_update_graph(
                 POSTPROCESS_PENDING if rows_changed else (previous_state or ""),
             )
         build_result["repaired_interrupted_build"] = interrupted
+        journal.close()
         from code_review_graph.parser import fast_engine_enabled
 
         if fast_engine_enabled():
@@ -913,8 +918,11 @@ def build_or_update_graph(
         return build_result
     finally:
         try:
-            if store is not None:
-                store.close()
+            try:
+                journal.close()
+            finally:
+                if store is not None:
+                    store.close()
         finally:
             lock.release()
 
