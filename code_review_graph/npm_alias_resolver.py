@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Callable, Optional
 
-from .workspace_resolver import WorkspaceResolver
+from .workspace_resolver import WorkspaceResolver, package_json_dirs
 
 _DEPENDENCY_SECTIONS = (
     "dependencies",
@@ -25,13 +25,6 @@ _DEPENDENCY_SECTIONS = (
 # Generated dependency trees can contain thousands of manifests and duplicate
 # package names. npm aliases are useful to the graph only when they point at
 # source that is intentionally part of the repository.
-_SKIPPED_DIRECTORIES = {
-    ".git",
-    ".hg",
-    ".svn",
-    ".venv",
-    "node_modules",
-}
 
 
 class NpmAliasResolver:
@@ -203,16 +196,7 @@ class NpmAliasResolver:
             self._package_roots = roots
             return roots
 
-        for directory, directory_names, file_names in os.walk(
-            scan_root, topdown=True, followlinks=False,
-        ):
-            directory_names[:] = [
-                name for name in directory_names
-                if name not in _SKIPPED_DIRECTORIES and not name.startswith(".")
-            ]
-            if "package.json" not in file_names:
-                continue
-            current = Path(directory)
+        for current in package_json_dirs(scan_root):
             # A copy under an ignored tree (``dist/``, ``vendor/``, a
             # ``.code-review-graphignore`` entry) is not a package the graph
             # holds: it would make the real one look ambiguous, or be picked

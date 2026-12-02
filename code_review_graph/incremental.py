@@ -211,39 +211,102 @@ def _new_worker_parser(repo_root_str: str) -> Any:
     return parser
 
 
+class _StartedPool:
+    """A process pool whose workers start before the files to parse are known.
+
+    Each worker waits in its initializer for the probe results and the shared
+    setup (see :func:`_seed_probe_results_when_ready`), so it can import its
+    modules while the parent still collects the files. :func:`_probed_executor`
+    takes the pool over; a pool nobody took is stopped with :meth:`discard`.
+    """
+
+    def __init__(self, max_workers: int, workers: int) -> None:
+        import multiprocessing
+
+        from .parser import _parser_load_timeout_seconds
+
+        context = multiprocessing.get_context()
+        self.max_workers = max_workers
+        self.queue = context.Queue()
+        # Every probe this run may start one after another, plus spare time.
+        timeout = 2 * _parser_load_timeout_seconds() + 60.0
+        self.executor = concurrent.futures.ProcessPoolExecutor(
+            max_workers=max_workers,
+            mp_context=context,
+            initializer=_seed_probe_results_when_ready,
+            initargs=(self.queue, timeout),
+        )
+        try:
+            # A pool starts a process per submitted task until it is full.
+            for _ in range(workers):
+                self.executor.submit(int)
+        except BaseException:
+            self.discard()
+            raise
+
+    def seed(self, results: Any, setup: dict[str, Any]) -> None:
+        """Hand every worker the probe results and the shared setup."""
+        for _ in range(self.max_workers):
+            self.queue.put((results, setup))
+
+    def close_queue(self) -> None:
+        # The workers are gone; copies no worker took need not reach the pipe.
+        self.queue.cancel_join_thread()
+        self.queue.close()
+
+    def discard(self) -> None:
+        """Stop a pool that will parse nothing, without waiting for its workers."""
+        try:
+            for process in list(getattr(self.executor, "_processes", {}).values()):
+                process.terminate()
+            self.executor.shutdown(wait=False, cancel_futures=True)
+        finally:
+            self.close_queue()
+
+
+# A build starts its parse workers while it checks the files when the
+# inventory holds at least this many paths, so they are ready sooner.
+_EARLY_POOL_MIN_CANDIDATES = 64
+
+
+def _early_pool(box: list[_StartedPool], candidates: list[str]) -> None:
+    """Start the parse pool into *box* if the parallel parse will likely run."""
+    if (
+        len(candidates) < _EARLY_POOL_MIN_CANDIDATES
+        or os.environ.get("CRG_SERIAL_PARSE", "") == "1"
+        or _select_executor_kind() != "process"
+    ):
+        return
+    box.append(_StartedPool(_MAX_PARSE_WORKERS, _MAX_PARSE_WORKERS))
+
+
 @contextmanager
 def _probed_executor(
-    parser: Any, rel_paths: list[str], max_workers: int,
+    parser: Any,
+    rel_paths: list[str],
+    max_workers: int,
+    started: _StartedPool | None = None,
 ) -> Iterator[concurrent.futures.Executor]:
     """Probe the grammars *rel_paths* need, then hand out the parse executor.
 
     Process workers start before the probe and take its results through a
-    queue, so the probe runs while they start up.
+    queue, so the probe runs while they start up. *started* is a pool whose
+    workers are already starting; this takes it over.
     """
     if _select_executor_kind() == "thread" or not rel_paths:
+        if started is not None:
+            started.discard()
         _prewarm_parser_probes(parser, rel_paths)
         with _make_executor(max_workers) as executor:
             yield executor
         return
-    import multiprocessing
+    from .parser import parser_probe_results
 
-    from .parser import _parser_load_timeout_seconds, parser_probe_results
-
-    context = multiprocessing.get_context()
-    queue = context.Queue()
-    workers = min(max_workers, len(rel_paths))
-    # Every probe this run may start one after another, plus spare time.
-    timeout = 2 * _parser_load_timeout_seconds() + 60.0
+    pool = started or _StartedPool(max_workers, min(max_workers, len(rel_paths)))
     try:
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=max_workers,
-            mp_context=context,
-            initializer=_seed_probe_results_when_ready,
-            initargs=(queue, timeout),
-        ) as executor:
+        with pool.executor as executor:
             # The probe waits on its own child process while this thread
-            # starts the workers: a pool starts a process per submitted task
-            # until it is full.
+            # works out the setup the workers share.
             failure: list[BaseException] = []
 
             def probe() -> None:
@@ -256,15 +319,11 @@ def _probed_executor(
             prober.start()
             setup: dict[str, Any] = {}
             try:
-                for _ in range(workers):
-                    executor.submit(int)
                 # While the workers start: what each would compute alike.
                 setup = _shared_worker_setup(parser, rel_paths)
             finally:
                 prober.join()
-                results = parser_probe_results()
-                for _ in range(max_workers):
-                    queue.put((results, setup))
+                pool.seed(parser_probe_results(), setup)
             if failure:
                 raise failure[0]
             yield executor
@@ -272,9 +331,7 @@ def _probed_executor(
             # instead of holding up the store (the exit joins them).
             executor.shutdown(wait=False)
     finally:
-        # The workers are gone; copies no worker took need not reach the pipe.
-        queue.cancel_join_thread()
-        queue.close()
+        pool.close_queue()
 
 logger = logging.getLogger(__name__)
 
@@ -2358,21 +2415,8 @@ def _keep_candidate(
     parser: CodeParser,
 ) -> bool:
     """Return whether one inventory path is a file the graph should hold."""
-    if _should_ignore(rel_path, ignore_patterns):
-        return False
-    # Skip paths that would exceed OS filename limits (macOS: 255 bytes
-    # per component, ~1024 total; Windows: 260 total).
-    try:
-        # ``os.fsdecode`` preserves undecodable POSIX filename bytes as
-        # surrogate escapes. Graph paths are stored as UTF-8, so reject
-        # those before the component-length checks call ``encode()``.
-        rel_path.encode("utf-8")
-        full_path = repo_root / rel_path
-    except (OSError, UnicodeEncodeError, ValueError):
-        logger.debug("Skipping path that cannot be represented safely")
-        return False
-    if len(str(full_path)) > 1000 or any(len(p.encode()) > 255 for p in full_path.parts):
-        logger.debug("Skipping overlong path: %s", rel_path[:120])
+    full_path = _candidate_path(repo_root, rel_path, ignore_patterns)
+    if full_path is None:
         return False
     if not full_path.is_file():
         return False
@@ -2383,6 +2427,85 @@ def _keep_candidate(
     if _is_binary(full_path):
         return False
     return True
+
+
+def _candidate_path(repo_root: Path, rel_path: str, ignore_patterns: list[str]) -> Path | None:
+    """The path of one inventory entry, or ``None`` when its name alone rules it out."""
+    if _should_ignore(rel_path, ignore_patterns):
+        return None
+    # Skip paths that would exceed OS filename limits (macOS: 255 bytes
+    # per component, ~1024 total; Windows: 260 total).
+    try:
+        # ``os.fsdecode`` preserves undecodable POSIX filename bytes as
+        # surrogate escapes. Graph paths are stored as UTF-8, so reject
+        # those before the component-length checks call ``encode()``.
+        rel_path.encode("utf-8")
+        full_path = repo_root / rel_path
+    except (OSError, UnicodeEncodeError, ValueError):
+        logger.debug("Skipping path that cannot be represented safely")
+        return None
+    text = str(full_path)
+    # No part is longer than the whole path, so a short path needs no split.
+    if len(text) > 1000 or (
+        len(text.encode()) > 255 and any(len(p.encode()) > 255 for p in full_path.parts)
+    ):
+        logger.debug("Skipping overlong path: %s", rel_path[:120])
+        return None
+    return full_path
+
+
+def _native_regular_text_files() -> Any:
+    """The native engine's threaded file check, or ``None`` when it is off."""
+    from .parser import fast_engine_enabled
+
+    if not fast_engine_enabled():
+        return None
+    try:
+        import crg_fast
+    except ImportError:
+        return None
+    return getattr(crg_fast, "regular_text_files", None)
+
+
+def _keep_candidates(
+    repo_root: Path,
+    candidates: list[str],
+    ignore_patterns: list[str],
+    parser: CodeParser,
+) -> list[str]:
+    """The inventory paths :func:`_keep_candidate` keeps, in the same order.
+
+    With the native engine the disk checks (regular file, not a link, no NUL
+    in the head) run on several threads. A path without a suffix is only
+    given to ``detect_language`` once it passed them, since naming its
+    language reads its shebang, as it did after the same checks before.
+    """
+    check = _native_regular_text_files()
+    if check is None or len(candidates) < _NATIVE_DISCOVERY_MIN:
+        return [
+            rel_path
+            for rel_path in candidates
+            if _keep_candidate(repo_root, rel_path, ignore_patterns, parser)
+        ]
+    staged: list[tuple[str, Path]] = []
+    for rel_path in candidates:
+        full_path = _candidate_path(repo_root, rel_path, ignore_patterns)
+        if full_path is None:
+            continue
+        if full_path.suffix and parser.detect_language(full_path) is None:
+            continue
+        staged.append((rel_path, full_path))
+    keeps = check([str(full_path) for _, full_path in staged], _NATIVE_DISCOVERY_THREADS)
+    return [
+        rel_path
+        for (rel_path, full_path), keep in zip(staged, keeps)
+        if keep and (full_path.suffix or parser.detect_language(full_path) is not None)
+    ]
+
+
+# Below this many paths the threads cost more than they save.
+_NATIVE_DISCOVERY_MIN = 64
+_NATIVE_DISCOVERY_THREADS = min(8, os.cpu_count() or 1)
 
 
 _reported_links: set[tuple[str, str]] = set()
@@ -2648,18 +2771,38 @@ def _collect_files(
     repo_root: Path,
     recurse_submodules: bool | None = None,
     follow_symlinks: bool | None = None,
+    on_inventory: Callable[[list[str]], None] | None = None,
 ) -> tuple[list[str], list[str], dict[str, str]]:
     """Return ``(files, followed, outside)``: the inventory, the part of it
     that is there only because a symlinked folder was followed, and the
-    followed folders outside the repository (real path to in-repo path)."""
-    ignore_patterns = _load_ignore_patterns(repo_root)
-    parser = _get_code_parser_cls()(repo_root)
-    candidates = _inventory_candidates(repo_root, recurse_submodules)
-    files = [
-        rel_path
-        for rel_path in candidates
-        if _keep_candidate(repo_root, rel_path, ignore_patterns, parser)
-    ]
+    followed folders outside the repository (real path to in-repo path).
+
+    *on_inventory* sees the unfiltered paths before they are checked.
+    """
+    # Git lists the files while the ignore rules load: it waits on its own
+    # processes, without the GIL.
+    listed: list[list[str]] = []
+    failed: list[BaseException] = []
+
+    def list_inventory() -> None:
+        try:
+            listed.append(_inventory_candidates(repo_root, recurse_submodules))
+        except BaseException as exc:  # re-raised below
+            failed.append(exc)
+
+    lister = threading.Thread(target=list_inventory, name="crg-inventory", daemon=True)
+    lister.start()
+    try:
+        ignore_patterns = _load_ignore_patterns(repo_root)
+        parser = _get_code_parser_cls()(repo_root)
+    finally:
+        lister.join()
+    if failed:
+        raise failed[0]
+    candidates = listed[0]
+    if on_inventory is not None:
+        on_inventory(candidates)
+    files = _keep_candidates(repo_root, candidates, ignore_patterns, parser)
     if not follow_symlinks_enabled(follow_symlinks):
         return files, [], {}
     followed, tree = _followed_extra_files(repo_root, candidates, ignore_patterns, parser)
@@ -3611,11 +3754,34 @@ def full_build(
             under paths inside the repository. When *None*, falls back to the
             ``CRG_FOLLOW_SYMLINKS`` env var. Default: off.
     """
+    started: list[_StartedPool] = []
+    try:
+        return _full_build(
+            repo_root, store, recurse_submodules, enrich, follow_symlinks,
+            defer_target_refresh, started,
+        )
+    finally:
+        # A pool started early that the parse did not take.
+        for pool in started:
+            pool.discard()
+
+
+def _full_build(
+    repo_root: Path,
+    store: GraphStore,
+    recurse_submodules: bool | None,
+    enrich: bool | None,
+    follow_symlinks: bool | None,
+    defer_target_refresh: bool,
+    started: list[_StartedPool],
+) -> dict:
+    """:func:`full_build`; *started* receives a parse pool started early."""
     repo_root = _canonical_repo_root(repo_root)
     store.bind_repo_root(repo_root)
     parser = _get_code_parser_cls()(repo_root)
     files, followed, followed_dirs = _collect_files(
         repo_root, recurse_submodules, follow_symlinks,
+        on_inventory=partial(_early_pool, started),
     )
     stale_files = _reconcile_stale_files(repo_root, store, files)
     # Recorded before parsing: a record ahead of the graph is harmless, one
@@ -3710,7 +3876,8 @@ def full_build(
             # orphan workers (issues #46, #136, PR #615). Override via
             # CRG_PARSE_EXECUTOR env.
             args_list = [(rel_path, str(repo_root), *summary_args) for rel_path in files]
-            with _probed_executor(parser, files, _MAX_PARSE_WORKERS) as executor:
+            pool = started.pop() if started else None
+            with _probed_executor(parser, files, _MAX_PARSE_WORKERS, pool) as executor:
                 # Rows the native extractor wrote go to the native store as
                 # they came from the worker, without NodeInfo objects here.
                 blobs = store.takes_rows_blobs() and not followed_dirs

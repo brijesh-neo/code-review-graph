@@ -16,6 +16,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyCapsule, PyList, PyString, PyTuple};
 use tree_sitter::ffi;
 
+mod discover;
 mod python_receivers;
 mod py_evidence;
 mod typed_calls;
@@ -409,6 +410,8 @@ fn crg_fast(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Parser>()?;
     module.add_class::<Tree>()?;
     module.add_class::<Node>()?;
+    module.add_function(wrap_pyfunction!(discover::regular_text_files, module)?)?;
+    module.add_function(wrap_pyfunction!(discover::package_json_dirs, module)?)?;
     module.add_function(wrap_pyfunction!(python_receivers::python_receiver_walk, module)?)?;
     module.add_function(wrap_pyfunction!(python_receivers::python_scan_declarations, module)?)?;
     module.add_function(wrap_pyfunction!(typed_calls::typed_call_walk, module)?)?;
