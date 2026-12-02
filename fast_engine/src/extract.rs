@@ -118,6 +118,10 @@ const TEST_RUNNER_NAMES: [&str; 8] =
 /// `CodeParser._TEST_MODIFIER_SUFFIXES`.
 const TEST_MODIFIER_SUFFIXES: [&str; 6] = ["only", "skip", "each", "todo", "concurrent", "failing"];
 /// `CodeParser._MAX_TEST_DESCRIPTION_LEN`.
+/// `CodeParser._VALUE_REF_SKIP_NAMES`.
+const VALUE_REF_SKIP_NAMES: [&str; 11] = [
+    "true", "false", "null", "undefined", "None", "True", "False", "self", "this", "cls", "super",
+];
 const MAX_TEST_DESCRIPTION_LEN: usize = 200;
 
 /// `str.isspace`, which `\s` and `str.strip()` follow: Unicode white space
@@ -334,7 +338,9 @@ impl<'py, 'a> Walk<'py, 'a> {
                 self.method(intern!(py, "_extract_ts_type_reference"), referenced(node()?))?;
             }
             // ``_extract_value_references`` returns at once for any other type.
-            if plan.value_reference_types.contains(kind) {
+            if plan.javascript && plan.value_reference_types.contains(kind) {
+                self.js_value_references(child, kind, cx)?;
+            } else if plan.value_reference_types.contains(kind) {
                 self.method(
                     intern!(py, "_extract_value_references"),
                     vec![
@@ -618,6 +624,111 @@ impl<'py, 'a> Walk<'py, 'a> {
 
     /// `_extract_calls` for JavaScript and TypeScript: the same nodes and
     /// edges, built here instead of in the Python method.
+    /// `_resolve_call_target` for a bare JS/TS name: a local definition is
+    /// qualified here, an imported one goes to Python (module resolution).
+    fn js_name_target(&self, cx: &Context<'py>, call_name: &str) -> PyResult<Bound<'py, PyAny>> {
+        let py = self.py;
+        let name = PyString::new(py, call_name);
+        Ok(if !cx.defined_names.is_none() && cx.defined_names.contains(&name)? {
+            PyString::new(py, &self.js_qualify(cx, call_name, None)?).into_any()
+        } else if !cx.import_map.is_none() && cx.import_map.contains(&name)? {
+            let defined = if cx.defined_names.is_truthy()? {
+                cx.defined_names.clone()
+            } else {
+                PyFrozenSet::empty(py)?.into_any()
+            };
+            self.callbacks.call_method1(
+                intern!(py, "_resolve_call_target"),
+                (name, cx.file_path.clone(), cx.language.clone(), cx.import_map.clone(), defined),
+            )?
+        } else {
+            name.into_any()
+        })
+    }
+    /// `_extract_value_references` for JS/TS: REFERENCES edges for known
+    /// names in object values, shorthand properties, member assignments,
+    /// array elements and call arguments.
+    fn js_value_references(&self, child: TsNode<'a>, kind: &str, cx: &Context<'py>) -> PyResult<()> {
+        let mut picked: Vec<TsNode<'a>> = Vec::new();
+        match kind {
+            "pair" => {
+                let value = Self::children(child)
+                    .into_iter()
+                    .rev()
+                    .find(|ch| !matches!(ch.kind(), ":" | "," | "comment"));
+                picked.extend(value.filter(|v| v.kind() == "identifier"));
+            }
+            "shorthand_property_identifier" => picked.push(child),
+            "assignment_expression" | "augmented_assignment" | "assignment" => {
+                let children = Self::children(child);
+                if children.len() < 3
+                    || !matches!(
+                        children[0].kind(),
+                        "member_expression" | "subscript_expression" | "attribute" | "subscript"
+                    )
+                {
+                    return Ok(());
+                }
+                let rhs = children.iter().rev().find(|ch| {
+                    !matches!(ch.kind(), "=" | ":" | "," | "comment" | "type_annotation")
+                });
+                picked.extend(rhs.copied().filter(|r| r.kind() == "identifier"));
+            }
+            "array" | "list" | "arguments" | "argument_list" => picked.extend(
+                Self::children(child).into_iter().filter(|ch| ch.kind() == "identifier"),
+            ),
+            _ => {}
+        }
+        if picked.is_empty() {
+            return Ok(());
+        }
+        let py = self.py;
+        let mut caller: Option<Bound<'py, PyAny>> = None;
+        for node in picked {
+            let name = self.text(node);
+            if name.is_empty()
+                || VALUE_REF_SKIP_NAMES.contains(&name.as_str())
+                || crate::py_extract::py_isupper(&name)
+                || name.chars().count() <= 1
+            {
+                continue;
+            }
+            let key = PyString::new(py, &name);
+            let defined = !cx.defined_names.is_none() && cx.defined_names.contains(&key)?;
+            if !defined && !(!cx.import_map.is_none() && cx.import_map.contains(&key)?) {
+                continue;
+            }
+            let target = self.js_name_target(cx, &name)?;
+            let source = match &caller {
+                Some(c) => c.clone(),
+                None => {
+                    let c = if cx.enclosing_func.is_truthy()? {
+                        let func: String = cx.enclosing_func.extract()?;
+                        let class: Option<String> = if cx.enclosing_class.is_truthy()? {
+                            Some(cx.enclosing_class.extract()?)
+                        } else {
+                            None
+                        };
+                        PyString::new(py, &self.js_qualify(cx, &func, class.as_deref())?).into_any()
+                    } else {
+                        cx.file_path.clone()
+                    };
+                    caller = Some(c.clone());
+                    c
+                }
+            };
+            let edge_info = parser_attr(py, &EDGE_INFO, "code_review_graph.parser", "EdgeInfo")?;
+            let edge = edge_info.call1((
+                intern!(py, "REFERENCES"),
+                source,
+                target,
+                cx.file_path.clone(),
+                node.start_position().row + 1,
+            ))?;
+            cx.edges.call_method1(intern!(py, "append"), (edge,))?;
+        }
+        Ok(())
+    }
     fn js_call(
         &self,
         call: TsNode<'a>,
@@ -689,24 +800,7 @@ impl<'py, 'a> Walk<'py, 'a> {
                 PyString::new(py, &self.js_qualify(cx, &call_name, Some(class))?).into_any()
             }
             (Some(_), _) => PyString::new(py, &call_name).into_any(),
-            (None, _) => {
-                let name = PyString::new(py, &call_name);
-                if !cx.defined_names.is_none() && cx.defined_names.contains(&name)? {
-                    PyString::new(py, &self.js_qualify(cx, &call_name, None)?).into_any()
-                } else if !cx.import_map.is_none() && cx.import_map.contains(&name)? {
-                    let defined = if cx.defined_names.is_truthy()? {
-                        cx.defined_names.clone()
-                    } else {
-                        PyFrozenSet::empty(py)?.into_any()
-                    };
-                    self.callbacks.call_method1(
-                        intern!(py, "_resolve_call_target"),
-                        (name, cx.file_path.clone(), cx.language.clone(), cx.import_map.clone(), defined),
-                    )?
-                } else {
-                    name.into_any()
-                }
-            }
+            (None, _) => self.js_name_target(cx, &call_name)?,
         };
         let edge_info = parser_attr(py, &EDGE_INFO, "code_review_graph.parser", "EdgeInfo")?;
         let line = call.start_position().row + 1;

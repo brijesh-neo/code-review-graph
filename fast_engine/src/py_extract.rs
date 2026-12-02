@@ -154,7 +154,7 @@ fn py_strip(text: &str) -> &str {
 }
 
 /// Python's `str.isupper()`.
-fn py_isupper(text: &str) -> bool {
+pub(crate) fn py_isupper(text: &str) -> bool {
     let mut cased = false;
     for c in text.chars() {
         if c.is_lowercase() {
