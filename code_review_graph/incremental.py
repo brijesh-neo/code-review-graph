@@ -79,6 +79,9 @@ _MCP_STDIO_ACTIVE = False
 # both cases and avoids rebuilding CodeParser (including its grammar probes and
 # parser caches) for every file in a parallel build.
 _PARSE_WORKER_STATE = threading.local()
+# What every parse worker of this build would otherwise compute alike at its
+# start (see ``CodeParser.worker_setup``). The pool initializer sets it.
+_SHARED_WORKER_SETUP: dict[str, Any] = {}
 # Chunks in flight per worker when parse workers share module caches. One
 # keeps each chunk's cache entries as fresh as possible; a feeder thread sends
 # the next chunk the moment one returns, so workers do not wait for it.
@@ -173,16 +176,39 @@ def _seed_probe_results_when_ready(queue: Any, timeout: float) -> None:
 
     The worker imports its modules while the parent still probes grammars.
     Without results in time it seeds nothing and probes what it needs itself.
+    The parent's worker setup (see ``CodeParser.worker_setup``) comes along.
     """
     import queue as queue_mod
 
     from .parser import seed_parser_probe_results
 
     try:
-        results = queue.get(timeout=timeout)
+        results, setup = queue.get(timeout=timeout)
     except (queue_mod.Empty, OSError, EOFError, ValueError):
         return
     seed_parser_probe_results(results)
+    _SHARED_WORKER_SETUP.clear()
+    _SHARED_WORKER_SETUP.update(setup or {})
+
+
+def _shared_worker_setup(parser: Any, rel_paths: list[str]) -> dict[str, Any]:
+    """``worker_setup`` of a fresh parser like the workers', or ``{}``."""
+    root = getattr(parser, "_repo_root", None)
+    if root is None:
+        return {}
+    try:
+        return dict(_get_code_parser_cls()(root).worker_setup(rel_paths))
+    except Exception as exc:  # noqa: BLE001 - each worker computes its own instead
+        logger.debug("No shared worker setup: %s", exc)
+        return {}
+
+
+def _new_worker_parser(repo_root_str: str) -> Any:
+    """A parse worker's parser, seeded with the parent's setup for this repository."""
+    parser = _get_code_parser_cls()(Path(repo_root_str))
+    if _SHARED_WORKER_SETUP:
+        parser.seed_worker_setup(_SHARED_WORKER_SETUP)
+    return parser
 
 
 @contextmanager
@@ -228,14 +254,17 @@ def _probed_executor(
 
             prober = threading.Thread(target=probe, name="crg-grammar-probe", daemon=True)
             prober.start()
+            setup: dict[str, Any] = {}
             try:
                 for _ in range(workers):
                     executor.submit(int)
+                # While the workers start: what each would compute alike.
+                setup = _shared_worker_setup(parser, rel_paths)
             finally:
                 prober.join()
                 results = parser_probe_results()
                 for _ in range(max_workers):
-                    queue.put(results)
+                    queue.put((results, setup))
             if failure:
                 raise failure[0]
             yield executor
@@ -3050,8 +3079,10 @@ def _prewarm_parser_probes(parser: Any, rel_paths: list[str]) -> None:
             continue
         if lang == "notebook":
             grammars.add("python")
-        elif lang in ("vue", "svelte"):
-            grammars.update(("javascript", "typescript", "html"))
+        elif lang == "vue":
+            grammars.update(("vue", "javascript", "typescript", "html"))
+        elif lang == "svelte":
+            grammars.update(("svelte", "javascript", "typescript", "html"))
         elif lang == "blade":
             grammars.update(("php", "html"))
         elif lang == "c" and suffix == ".h":
@@ -3242,7 +3273,7 @@ def _parse_single_file(
         parser = getattr(_PARSE_WORKER_STATE, "parser", None)
         parser_repo_root = getattr(_PARSE_WORKER_STATE, "repo_root", None)
         if parser is None or parser_repo_root != repo_root_str:
-            parser = _get_code_parser_cls()(Path(repo_root_str))
+            parser = _new_worker_parser(repo_root_str)
             _PARSE_WORKER_STATE.parser = parser
             _PARSE_WORKER_STATE.repo_root = repo_root_str
             if summary_dir is not None and fingerprint is not None:
@@ -3334,7 +3365,7 @@ def parse_single_file_rows(args: tuple[str, ...]) -> tuple[str, str, bytes | Non
         fhash = hashlib.sha256(raw).hexdigest()
         parser = getattr(_PARSE_WORKER_STATE, "parser", None)
         if parser is None or getattr(_PARSE_WORKER_STATE, "repo_root", None) != repo_root_str:
-            parser = _get_code_parser_cls()(Path(repo_root_str))
+            parser = _new_worker_parser(repo_root_str)
             _PARSE_WORKER_STATE.parser = parser
             _PARSE_WORKER_STATE.repo_root = repo_root_str
         return (rel_path, fhash, _python_rows_blob(parser, abs_path, raw, fhash), None)

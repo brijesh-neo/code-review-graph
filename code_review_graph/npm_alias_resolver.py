@@ -183,6 +183,15 @@ class NpmAliasResolver:
         self._file_dir_cache[raw_dir] = aliases
         return aliases
 
+    def local_package_roots(self) -> dict[str, list[Path]]:
+        """The local package index, for :meth:`seed_local_package_roots` elsewhere."""
+        return self._local_package_roots()
+
+    def seed_local_package_roots(self, roots: dict[str, list[Path]]) -> None:
+        """Take the index another resolver of the same repository built."""
+        if self._package_roots is None:
+            self._package_roots = roots
+
     def _local_package_roots(self) -> dict[str, list[Path]]:
         """Index local package names without following generated/symlinked trees."""
         if self._package_roots is not None:
