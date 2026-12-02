@@ -221,7 +221,34 @@ impl<'py, 'a> Walk<'py, 'a> {
             {
                 continue;
             }
-            if plan.class_types.contains(kind)
+            if plan.javascript && plan.class_types.contains(kind) {
+                match self.js_class(child, &node, cx, depth, plan)? {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => {
+                        if self
+                            .method(
+                                intern!(py, "_extract_classes"),
+                                vec![
+                                    node()?,
+                                    cx.source.clone(),
+                                    cx.language.clone(),
+                                    cx.file_path.clone(),
+                                    cx.nodes.clone(),
+                                    cx.edges.clone(),
+                                    cx.enclosing_class.clone(),
+                                    cx.import_map.clone(),
+                                    cx.defined_names.clone(),
+                                    depth_obj.clone(),
+                                ],
+                            )?
+                            .is_truthy()?
+                        {
+                            continue;
+                        }
+                    }
+                }
+            } else if plan.class_types.contains(kind)
                 && self
                     .method(
                         intern!(py, "_extract_classes"),
@@ -918,6 +945,160 @@ impl<'py, 'a> Walk<'py, 'a> {
             edges: cx.edges.clone(),
             enclosing_class: cx.enclosing_class.clone(),
             enclosing_func: PyString::new(py, &name).into_any(),
+            import_map: cx.import_map.clone(),
+            defined_names: cx.defined_names.clone(),
+            go_receiver_bindings: py.None().into_bound(py),
+            js: cx.js.clone(),
+        };
+        self.extract_walk(child, depth + 1, plan, &inner)?;
+        Ok(Some(true))
+    }
+    /// The generic `_get_name` loop: the first direct child of a name kind.
+    fn js_generic_name(&self, children: &[TsNode<'a>]) -> Option<String> {
+        children
+            .iter()
+            .find(|c| {
+                matches!(
+                    c.kind(),
+                    "identifier"
+                        | "name"
+                        | "type_identifier"
+                        | "property_identifier"
+                        | "simple_identifier"
+                        | "constant"
+                        | "field_identifier"
+                )
+            })
+            .map(|c| self.text(*c))
+    }
+    /// `_get_bases` for JavaScript and TypeScript.
+    fn js_bases(&self, children: &[TsNode<'a>]) -> Vec<String> {
+        let mut clauses = Vec::new();
+        for child in children {
+            if child.kind() == "class_heritage" {
+                clauses.extend(Self::children(*child));
+            } else {
+                clauses.push(*child);
+            }
+        }
+        let mut bases = Vec::new();
+        for clause in clauses {
+            if !matches!(
+                clause.kind(),
+                "extends_clause" | "implements_clause" | "extends_type_clause"
+            ) {
+                continue;
+            }
+            for sub in Self::children(clause) {
+                match sub.kind() {
+                    "identifier" | "type_identifier" | "nested_identifier" => {
+                        bases.push(self.text(sub))
+                    }
+                    "generic_type" => {
+                        if let Some(head) = Self::children(sub).into_iter().find(|i| {
+                            matches!(i.kind(), "type_identifier" | "nested_type_identifier")
+                        }) {
+                            bases.push(self.text(head));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        bases
+    }
+    /// `_extract_classes` for JavaScript and TypeScript. `None` hands the
+    /// node back to Python (custom languages, annotation modifiers).
+    fn js_class(
+        &self,
+        child: TsNode<'a>,
+        node: &dyn Fn() -> PyResult<Bound<'py, PyAny>>,
+        cx: &Context<'py>,
+        depth: usize,
+        plan: &ExtractPlan,
+    ) -> PyResult<Option<bool>> {
+        let py = self.py;
+        if self.js_custom(cx)? {
+            return Ok(None);
+        }
+        let children = Self::children(child);
+        if children.iter().any(|c| c.kind() == "modifiers") {
+            return Ok(None);
+        }
+        let Some(name) = self.js_generic_name(&children).filter(|n| !n.is_empty()) else {
+            return Ok(Some(false));
+        };
+        let class: Option<String> = if cx.enclosing_class.is_truthy()? {
+            Some(cx.enclosing_class.extract()?)
+        } else {
+            None
+        };
+        let extra = PyDict::new(py);
+        if plan.typescript
+            && matches!(child.kind(), "interface_declaration" | "type_alias_declaration")
+        {
+            extra.set_item(intern!(py, "typescript_kind"), child.kind())?;
+        }
+        if Self::js_has_doc_comment(child) {
+            let doc = self.callbacks.call_method1(
+                intern!(py, "_get_docstring_summary"),
+                (node()?, cx.language.clone()),
+            )?;
+            if doc.is_truthy()? {
+                extra.set_item(intern!(py, "docstring"), doc)?;
+            }
+        }
+        let line = child.start_position().row + 1;
+        let node_info = parser_attr(py, &NODE_INFO, "code_review_graph.parser", "NodeInfo")?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item(intern!(py, "kind"), intern!(py, "Class"))?;
+        kwargs.set_item(intern!(py, "name"), &name)?;
+        kwargs.set_item(intern!(py, "file_path"), cx.file_path.clone())?;
+        kwargs.set_item(intern!(py, "line_start"), line)?;
+        kwargs.set_item(intern!(py, "line_end"), child.end_position().row + 1)?;
+        kwargs.set_item(intern!(py, "language"), cx.language.clone())?;
+        kwargs.set_item(intern!(py, "parent_name"), cx.enclosing_class.clone())?;
+        kwargs.set_item(intern!(py, "modifiers"), py.None())?;
+        kwargs.set_item(intern!(py, "extra"), extra)?;
+        let info = node_info.call((), Some(&kwargs))?;
+        cx.nodes.call_method1(intern!(py, "append"), (info,))?;
+        let edge_info = parser_attr(py, &EDGE_INFO, "code_review_graph.parser", "EdgeInfo")?;
+        let container = match &class {
+            Some(class) => PyString::new(py, &self.js_qualify(cx, class, None)?).into_any(),
+            None => cx.file_path.clone(),
+        };
+        let qualified = PyString::new(py, &self.js_qualify(cx, &name, class.as_deref())?);
+        let edge = edge_info.call1((
+            intern!(py, "CONTAINS"),
+            container,
+            qualified.clone(),
+            cx.file_path.clone(),
+            line,
+        ))?;
+        cx.edges.call_method1(intern!(py, "append"), (edge,))?;
+        for base in self.js_bases(&children) {
+            let edge = edge_info.call1((
+                intern!(py, "INHERITS"),
+                qualified.clone(),
+                base,
+                cx.file_path.clone(),
+                line,
+                PyDict::new(py),
+            ))?;
+            cx.edges.call_method1(intern!(py, "append"), (edge,))?;
+        }
+        let recursive = match &class {
+            Some(parent) => format!("{parent}.{name}"),
+            None => name.clone(),
+        };
+        let inner = Context {
+            source: cx.source.clone(),
+            language: cx.language.clone(),
+            file_path: cx.file_path.clone(),
+            nodes: cx.nodes.clone(),
+            edges: cx.edges.clone(),
+            enclosing_class: PyString::new(py, &recursive).into_any(),
+            enclosing_func: py.None().into_bound(py),
             import_map: cx.import_map.clone(),
             defined_names: cx.defined_names.clone(),
             go_receiver_bindings: py.None().into_bound(py),
