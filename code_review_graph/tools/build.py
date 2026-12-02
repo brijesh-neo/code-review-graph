@@ -372,6 +372,7 @@ def _run_postprocess_steps(
                 f"Target-resolution refresh failed: {type(e).__name__}: {e}"
             )
     store.drop_change_scope()
+    store.create_deferred_indexes()
 
     # -- Signatures + FTS (fast, always run unless "none") --
     timing: dict[str, float] = {}

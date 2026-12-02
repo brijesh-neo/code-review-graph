@@ -1136,6 +1136,13 @@ BUILD_CACHE_KIB = 100 * 1024
 BUILD_MMAP_BYTES = 1024 * 1024 * 1024
 
 
+DEFERRED_EDGE_INDEXES = frozenset({
+    "idx_edges_target_kind",
+    "idx_edges_source_kind",
+    "idx_edges_kind_target_resolution",
+})
+
+
 class GraphStore:
     """SQLite-backed code knowledge graph."""
 
@@ -1527,7 +1534,40 @@ class GraphStore:
             return False
         return True
 
+    def create_deferred_indexes(self) -> None:
+        """Build the edge indexes a first build left for after its resolvers."""
+        later: Optional[list[tuple[str, str]]] = getattr(self, "_deferred_indexes", None)
+        self._deferred_indexes: Optional[list[tuple[str, str]]] = None
+        if not later:
+            return
+        if self._conn.in_transaction:
+            self._conn.commit()
+        with self._sort_threads():
+            for _name, sql in later:
+                self._conn.execute(sql)
+        self._conn.commit()
+        # The build's ANALYZE ran before these existed. Their statistics are
+        # taken now, over the resolved rows the queries will read.
+        try:
+            self._conn.execute("PRAGMA analysis_limit=1000")
+            for name, _sql in later:
+                if name in DEFERRED_EDGE_INDEXES:
+                    self._conn.execute(f'ANALYZE "{name}"')  # nosec B608
+            self._conn.commit()
+        except sqlite3.OperationalError as exc:
+            self._conn.rollback()
+            logger.warning("Could not refresh query planner statistics: %s", exc)
+
     def close(self) -> None:
+        try:
+            if getattr(self, "_deferred_indexes", None):
+                # Closing drops an open transaction anyway; the indexes must
+                # not commit it.
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                self.create_deferred_indexes()
+        except sqlite3.Error as exc:
+            logger.warning("Could not build the deferred edge indexes: %s", exc)
         # No gc.collect() here: every MCP tool call opens and closes a store,
         # and a full collection costs ~10 ms or more per call. Builds release
         # memory once, through shrink_memory(), when they finish.
@@ -2412,6 +2452,18 @@ class GraphStore:
                 )
             }
             missing = [sql for name, sql in indexes if name not in present]
+            if fresh is not None:
+                # Resolvers rewrite endpoints and resolution on a share of the
+                # rows; with these indexes in place each such write updated
+                # them too. They are built after those passes instead
+                # (create_deferred_indexes), before anything looks rows up by
+                # endpoint.
+                later = [
+                    (name, sql) for name, sql in indexes
+                    if name not in present and name in DEFERRED_EDGE_INDEXES
+                ]
+                self._deferred_indexes = later
+                missing = [sql for sql in missing if all(sql != s for _n, s in later)]
             if missing:
                 with self._sort_threads():
                     for sql in missing:
@@ -4302,6 +4354,7 @@ class GraphStore:
             folded = self._native_link_fold()
             if folded >= 0:
                 self._resolution_guessed = False
+                self.create_deferred_indexes()
                 self._settle_collision_endpoints(None)
                 return folded
             self._resolve_inherited_endpoints()
