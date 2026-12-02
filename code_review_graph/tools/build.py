@@ -905,10 +905,10 @@ def build_or_update_graph(
                 POSTPROCESS_PENDING if rows_changed else (previous_state or ""),
             )
         build_result["repaired_interrupted_build"] = interrupted
-        if full_rebuild:
-            from code_review_graph.parser import fast_engine_enabled
+        from code_review_graph.parser import fast_engine_enabled
 
-            if fast_engine_enabled():
+        if fast_engine_enabled():
+            if not store.trim_free_pages() and full_rebuild:
                 store.truncate_wal()
         return build_result
     finally:
