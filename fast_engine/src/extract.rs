@@ -74,7 +74,7 @@ struct Context<'py> {
     js: JsFacts,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct JsFacts {
     /// `normalize_file_path(file_path)`, the path half of `_qualify`.
     qualified_path: OnceCell<String>,
@@ -95,6 +95,7 @@ enum CallOutcome {
 }
 
 static EDGE_INFO: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static NODE_INFO: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static NORMALIZE_FILE_PATH: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 fn parser_attr<'py>(
@@ -109,6 +110,20 @@ fn parser_attr<'py>(
         })?
         .bind(py)
         .clone())
+}
+
+/// `_TEST_RUNNER_NAMES`.
+const TEST_RUNNER_NAMES: [&str; 8] =
+    ["describe", "it", "test", "beforeEach", "afterEach", "beforeAll", "afterAll", "suite"];
+/// `CodeParser._TEST_MODIFIER_SUFFIXES`.
+const TEST_MODIFIER_SUFFIXES: [&str; 6] = ["only", "skip", "each", "todo", "concurrent", "failing"];
+/// `CodeParser._MAX_TEST_DESCRIPTION_LEN`.
+const MAX_TEST_DESCRIPTION_LEN: usize = 200;
+
+/// `str.isspace`, which `\s` and `str.strip()` follow: Unicode white space
+/// plus the four ASCII separators U+001C..U+001F.
+fn py_isspace(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
 /// Identifier kinds `_get_call_name` takes as a member call's method name.
@@ -279,7 +294,7 @@ impl<'py, 'a> Walk<'py, 'a> {
             }
             if plan.call_types.contains(kind) {
                 if plan.javascript {
-                    match self.js_call(child, cx)? {
+                    match self.js_call(child, cx, depth, plan)? {
                         CallOutcome::Skip => continue,
                         CallOutcome::Continue => {}
                         CallOutcome::Delegate => {
@@ -498,9 +513,118 @@ impl<'py, 'a> Walk<'py, 'a> {
         })
     }
 
-    /// `_extract_calls` for JavaScript and TypeScript outside test files:
-    /// the same edge, built here instead of in the Python method.
-    fn js_call(&self, call: TsNode<'a>, cx: &Context<'py>) -> PyResult<CallOutcome> {
+    /// `_get_base_call_name`: `describe` for `describe.only(...)`.
+    fn js_base_call_name(&self, call: TsNode<'a>) -> Option<String> {
+        let first = call.child(0)?;
+        if first.kind() != "member_expression" {
+            return None;
+        }
+        let children = Self::children(first);
+        let rightmost = children
+            .iter()
+            .rev()
+            .find(|c| matches!(c.kind(), "identifier" | "property_identifier"))
+            .map(|c| self.text(*c))?;
+        if !TEST_MODIFIER_SUFFIXES.contains(&rightmost.as_str()) {
+            return None;
+        }
+        for child in &children {
+            if child.kind() == "identifier" {
+                return Some(self.text(*child));
+            }
+            if child.kind() == "member_expression" {
+                if let Some(inner) = Self::children(*child).into_iter().find(|i| i.kind() == "identifier") {
+                    return Some(self.text(inner));
+                }
+            }
+        }
+        None
+    }
+
+    /// `_get_test_description`: the first string argument, whitespace
+    /// collapsed, at most 200 characters.
+    fn js_test_description(&self, call: TsNode<'a>) -> Option<String> {
+        for child in Self::children(call) {
+            if child.kind() != "arguments" {
+                continue;
+            }
+            for arg in Self::children(child) {
+                if matches!(arg.kind(), "string" | "template_string") {
+                    let raw = self.text(arg);
+                    let stripped = raw.trim_matches(|c| matches!(c, '\'' | '"' | '`'));
+                    let collapsed = stripped.split(py_isspace).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+                    return Some(collapsed.chars().take(MAX_TEST_DESCRIPTION_LEN).collect());
+                }
+            }
+        }
+        None
+    }
+
+    /// The test-runner branch of `_extract_calls`: a Test node, its CONTAINS
+    /// edge, and the call's subtree walked with the test as the function.
+    fn js_test_block(
+        &self,
+        call: TsNode<'a>,
+        cx: &Context<'py>,
+        effective: &str,
+        class: Option<&str>,
+        depth: usize,
+        plan: &ExtractPlan,
+    ) -> PyResult<()> {
+        let py = self.py;
+        let line = call.start_position().row + 1;
+        let base = match self.js_test_description(call) {
+            Some(desc) if !desc.is_empty() => format!("{effective}:{desc}"),
+            _ => effective.to_string(),
+        };
+        let synthetic = format!("{base}@L{line}");
+        let qualified = self.js_qualify(cx, &synthetic, class)?;
+        let node_info = parser_attr(py, &NODE_INFO, "code_review_graph.parser", "NodeInfo")?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item(intern!(py, "kind"), intern!(py, "Test"))?;
+        kwargs.set_item(intern!(py, "name"), &synthetic)?;
+        kwargs.set_item(intern!(py, "file_path"), cx.file_path.clone())?;
+        kwargs.set_item(intern!(py, "line_start"), line)?;
+        kwargs.set_item(intern!(py, "line_end"), call.end_position().row + 1)?;
+        kwargs.set_item(intern!(py, "language"), cx.language.clone())?;
+        kwargs.set_item(intern!(py, "parent_name"), cx.enclosing_class.clone())?;
+        kwargs.set_item(intern!(py, "is_test"), true)?;
+        let node = node_info.call((), Some(&kwargs))?;
+        cx.nodes.call_method1(intern!(py, "append"), (node,))?;
+        let container = if cx.enclosing_func.is_truthy()? {
+            let func: String = cx.enclosing_func.extract()?;
+            PyString::new(py, &self.js_qualify(cx, &func, class)?).into_any()
+        } else {
+            cx.file_path.clone()
+        };
+        let edge_info = parser_attr(py, &EDGE_INFO, "code_review_graph.parser", "EdgeInfo")?;
+        let edge = edge_info.call1((intern!(py, "CONTAINS"), container, qualified, cx.file_path.clone(), line))?;
+        cx.edges.call_method1(intern!(py, "append"), (edge,))?;
+        let inner = Context {
+            source: cx.source.clone(),
+            language: cx.language.clone(),
+            file_path: cx.file_path.clone(),
+            nodes: cx.nodes.clone(),
+            edges: cx.edges.clone(),
+            enclosing_class: cx.enclosing_class.clone(),
+            enclosing_func: PyString::new(py, &synthetic).into_any(),
+            import_map: cx.import_map.clone(),
+            defined_names: cx.defined_names.clone(),
+            go_receiver_bindings: py.None().into_bound(py),
+            js: cx.js.clone(),
+        };
+        self.extract_walk(call, depth + 1, plan, &inner)
+    }
+
+    /// `_extract_calls` for JavaScript and TypeScript: the same nodes and
+    /// edges, built here instead of in the Python method.
+    fn js_call(
+        &self,
+        call: TsNode<'a>,
+        cx: &Context<'py>,
+        depth: usize,
+        plan: &ExtractPlan,
+    ) -> PyResult<CallOutcome> {
         let py = self.py;
         if self.js_dead_guard(call) {
             return Ok(CallOutcome::Skip);
@@ -526,14 +650,22 @@ impl<'py, 'a> Walk<'py, 'a> {
                 *cx.js.test_path.get_or_init(|| test)
             }
         };
-        if test_path {
-            return Ok(CallOutcome::Delegate);
-        }
         let class: Option<String> = if cx.enclosing_class.is_truthy()? {
             Some(cx.enclosing_class.extract()?)
         } else {
             None
         };
+        if test_path {
+            let effective = if TEST_RUNNER_NAMES.contains(&call_name.as_str()) {
+                call_name.clone()
+            } else {
+                self.js_base_call_name(call).filter(|b| !b.is_empty()).unwrap_or_else(|| call_name.clone())
+            };
+            if TEST_RUNNER_NAMES.contains(&effective.as_str()) {
+                self.js_test_block(call, cx, &effective, class.as_deref(), depth, plan)?;
+                return Ok(CallOutcome::Skip);
+            }
+        }
         let caller = if cx.enclosing_func.is_truthy()? {
             let func: String = cx.enclosing_func.extract()?;
             PyString::new(py, &self.js_qualify(cx, &func, class.as_deref())?).into_any()
