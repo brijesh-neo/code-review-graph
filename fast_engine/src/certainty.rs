@@ -226,6 +226,9 @@ pub(crate) struct Current<'a> {
 pub(crate) enum Decision {
     /// A value not read the way SQLite does: the caller runs the SQL.
     Back,
+    /// The row's confidence must be read with SQLite's JSON functions, and
+    /// no connection was given: the caller decides it again with one.
+    Lookup,
     Same,
     Change(RowChange),
 }
@@ -235,8 +238,7 @@ pub(crate) fn decide(
     row: &Current,
     names: &HashSet<Vec<u8>>,
     settings: &Settings,
-    lookup: &Stmt,
-    db: *mut ffi::sqlite3,
+    lookup: Option<(&Stmt, *mut ffi::sqlite3)>,
     folded: &mut Folded,
 ) -> Result<Decision, String> {
     let Current { id, kind, source, target, extra, tier, resolution, confidence } = *row;
@@ -282,10 +284,13 @@ pub(crate) fn decide(
         Some(AMBIGUOUS_TIER) => Number::Real(score_ambiguous),
         _ => {
             let from_extra = match extra {
-                Some(e) if has(&settings.confidence) => match json_confidence(lookup, db, e)? {
-                    Some(value) => value,
-                    None => return Ok(Decision::Back),
-                },
+                Some(e) if has(&settings.confidence) => {
+                    let Some((lookup, db)) = lookup else { return Ok(Decision::Lookup) };
+                    match json_confidence(lookup, db, e)? {
+                        Some(value) => value,
+                        None => return Ok(Decision::Back),
+                    }
+                }
                 _ => Number::Null,
             };
             match from_extra {
@@ -368,8 +373,8 @@ pub(crate) fn plan(
         let Ok(confidence) = number_column(raw, 7) else { return Ok(None) };
         let kind = if kind == "TESTED_BY" { Kind::TestedBy } else { Kind::Target };
         let current = Current { id, kind, source, target, extra, tier, resolution, confidence: &confidence };
-        match decide(&current, &names, settings, &lookup, db, &mut folded)? {
-            Decision::Back => return Ok(None),
+        match decide(&current, &names, settings, Some((&lookup, db)), &mut folded)? {
+            Decision::Back | Decision::Lookup => return Ok(None),
             Decision::Same => {}
             Decision::Change(change) => {
                 if change.resolution.is_some() {
