@@ -1184,22 +1184,28 @@ def _print_tool_result(args, result, repo_root: "Path | None") -> None:
 
 
 def _run_diagram(args, repo_root: Path, store) -> None:
-    """Write or print the Mermaid diagrams the diagram command asked for."""
+    """Write or print the Mermaid diagrams the diagram command asked for.
+
+    "changes" is several small diagrams (an overview, one per service, the
+    flows touched), so its --out is a directory.
+    """
     from . import mermaid
 
-    def draw(kind: str) -> str:
+    def draw(kind: str) -> dict[str, str]:
         if kind == "services":
-            return mermaid.services_diagram(
+            return {kind: mermaid.services_diagram(
                 store, repo_root, depth=args.depth, max_services=args.max_services,
                 include_tests=args.include_tests,
-            )
+            )}
         if kind == "users":
-            return mermaid.users_diagram(
+            return {kind: mermaid.users_diagram(
                 store, repo_root, depth=args.depth, max_services=args.max_services,
                 include_tests=args.include_tests,
-            )
+            )}
         if kind == "flow":
-            return mermaid.flow_diagram(store, repo_root, flow=args.flow, depth=args.depth)
+            return {kind: mermaid.flow_diagram(
+                store, repo_root, flow=args.flow, depth=args.depth,
+            )}
         from .incremental import DEFAULT_REVIEW_BASE, discover_review_changes
 
         notes: list[str] = []
@@ -1208,30 +1214,40 @@ def _run_diagram(args, repo_root: Path, store) -> None:
         )
         for note in notes:
             print(f"Note: {note}", file=sys.stderr)
-        return mermaid.changes_diagram(
+        return mermaid.changes_diagrams(
             store, repo_root, changed, base, depth=args.depth,
             include_tests=args.include_tests,
         )
+
+    def write_all(out_dir: Path, diagrams: dict[str, str]) -> None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for stem, text in diagrams.items():
+            path = out_dir / f"{stem}.mmd"
+            path.write_text(text, encoding="utf-8")
+            print(f"Wrote {path}")
 
     if args.kind == "all":
         if not args.out:
             print("Error: diagram all needs --out DIRECTORY", file=sys.stderr)
             raise SystemExit(2)
         out_dir = Path(args.out).expanduser()
-        out_dir.mkdir(parents=True, exist_ok=True)
         for kind in mermaid.KINDS:
-            path = out_dir / f"{kind}.mmd"
-            path.write_text(draw(kind), encoding="utf-8")
-            print(f"Wrote {path}")
+            diagrams = draw(kind)
+            write_all(out_dir / "changes" if kind == "changes" else out_dir, diagrams)
         return
-    text = draw(args.kind)
-    if args.out:
+    diagrams = draw(args.kind)
+    if args.out and args.kind == "changes":
+        write_all(Path(args.out).expanduser(), diagrams)
+    elif args.out:
         path = Path(args.out).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_text(diagrams[args.kind], encoding="utf-8")
         print(f"Wrote {path}")
     else:
-        print(text, end="")
+        for i, (stem, text) in enumerate(diagrams.items()):
+            if len(diagrams) > 1:
+                print(("\n" if i else "") + f"%% ===== {stem}.mmd =====")
+            print(text, end="")
 
 
 def _run_standalone_tool_command(args) -> None:
@@ -2468,7 +2484,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     diagram_cmd.add_argument(
         "--out", "-o", default=None,
-        help="File to write (a directory for 'all'); prints to stdout when omitted",
+        help="File to write (a directory for 'changes' and 'all'); prints to stdout when omitted",
     )
     diagram_cmd.add_argument(
         "--depth", type=_positive_int, default=2,

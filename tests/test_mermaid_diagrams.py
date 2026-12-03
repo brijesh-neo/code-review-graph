@@ -104,7 +104,7 @@ def test_users_diagram_counts_entry_points_with_singular_plural(built):
     assert "1 entry points" not in text and "1 flows" not in text
 
 
-def test_changes_diagram_counts_new_changed_and_removed(built):
+def test_changes_diagrams_count_new_changed_and_removed(built):
     repo, store = built
     api = repo / "src" / "payments" / "api.py"
     api.write_text(PAYMENTS.replace("return amount > 0", "return amount >= 0")
@@ -114,12 +114,16 @@ def test_changes_diagram_counts_new_changed_and_removed(built):
     assert summary == {"payments": {
         "added": ["capture"], "changed": ["validate"], "removed": ["refund"],
     }}
-    text = mermaid.changes_diagram(store, repo, ["src/payments/api.py"], "HEAD")
+    diagrams = mermaid.changes_diagrams(store, repo, ["src/payments/api.py"], "HEAD")
+    assert sorted(diagrams) == ["flows", "overview", "service-payments"]
+    text = diagrams["service-payments"]
     assert '"payments: +1 new, ~1 changed, -1 removed, 1 without tests, 1 not in graph"' in text
     assert '["+ capture<br/>not in graph"]:::added' in text  # the graph is not updated yet
     assert "not in the graph yet" in text
     assert '["- refund"]:::removed' in text
-    callers = [line for line in text.splitlines() if line.strip().endswith('["orders"]')]
+    overview = diagrams["overview"]
+    assert "payments<br/>+1 new, ~1 changed, -1 removed" in overview
+    callers = [line for line in overview.splitlines() if line.strip().endswith('["orders"]')]
     assert len(callers) <= 1  # a caller service is declared once
 
 
@@ -130,7 +134,7 @@ def _node_id(text: str, label: str) -> str:
     )
 
 
-def test_changes_diagram_shows_calls_flows_and_functions_without_tests(built):
+def test_changes_diagrams_show_calls_flows_and_functions_without_tests(built):
     repo, store = built
     api = repo / "src" / "payments" / "api.py"
     api.write_text(PAYMENTS.replace(
@@ -144,18 +148,21 @@ def test_changes_diagram_shows_calls_flows_and_functions_without_tests(built):
     _git(repo, "add", ".")
     incremental_update(repo, store, base="HEAD")
     store_flows(store, trace_flows(store))
-    text = mermaid.changes_diagram(store, repo, ["src/payments/api.py"], "HEAD")
+    diagrams = mermaid.changes_diagrams(store, repo, ["src/payments/api.py"], "HEAD")
+    text = diagrams["service-payments"]
     assert "not in graph" not in text
     capture = _node_id(text, "+ capture<br/>no tests")
     charge = _node_id(text, "~ charge")
     assert f"  {charge} --> {capture}" in text.splitlines()  # call between changed code
     assert "without tests" in text and "classDef untested" in text
     assert f"class {capture} untested" in text
-    assert 'subgraph touched["Flows touched: ' in text
-    assert any(line.strip().endswith(f"-.- {capture}") for line in text.splitlines())
+    flows = diagrams["flows"]
+    assert 'subgraph touched["Flows touched: ' in flows
+    capture = _node_id(flows, "+ capture<br/>no tests")
+    assert any(line.strip().endswith(f"-.- {capture}") for line in flows.splitlines())
 
 
-def test_changes_diagram_rejects_unsafe_base(built):
+def test_changes_diagrams_reject_unsafe_base(built):
     repo, store = built
     with pytest.raises(ValueError):
         mermaid.summarize_changes(repo, ["src/payments/api.py"], "--output=/tmp/x")
@@ -179,4 +186,5 @@ def test_cli_writes_every_kind_as_mmd(built, tmp_path):
     )
     assert result.returncode == 0, result.stderr
     for kind in mermaid.KINDS:
-        assert (out / f"{kind}.mmd").read_text().startswith(("flowchart", "%%"))
+        path = out / "changes" / "overview.mmd" if kind == "changes" else out / f"{kind}.mmd"
+        assert path.read_text().startswith(("flowchart", "%%"))

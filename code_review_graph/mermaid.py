@@ -108,6 +108,9 @@ class _Ids:
         self.prefix = prefix
         self._ids: dict[str, str] = {}
 
+    def __contains__(self, key: str) -> bool:
+        return key in self._ids
+
     def __call__(self, key: str) -> str:
         if key not in self._ids:
             self._ids[key] = f"{self.prefix}{len(self._ids) + 1}"
@@ -457,122 +460,232 @@ def _flows_through(store: GraphStore, qns: list[str]) -> dict[int, tuple[str, fl
     return flows
 
 
-def changes_diagram(
+_CHANGE_CLASSES = (
+    "  classDef added fill:#e6ffed,stroke:#2da44e",
+    "  classDef changed fill:#fff8c5,stroke:#bf8700",
+    "  classDef removed fill:#ffebe9,stroke:#cf222e",
+)
+_UNTESTED_CLASS = "  classDef untested stroke:#cf222e,stroke-width:3px,stroke-dasharray:5 5"
+_MARKS = (("+", "added"), ("~", "changed"), ("-", "removed"))
+
+
+def _slug(svc: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", svc).strip("-.") or "root"
+
+
+class _ChangeSet:
+    """A diff by service, with the graph node, flows and test status of each symbol."""
+
+    def __init__(
+        self, store: GraphStore, repo_root: Path, files: list[str], base: str,
+        depth: int, include_tests: bool,
+    ) -> None:
+        self.base = base
+        self.summary = _summarize(
+            repo_root, files, base, depth=depth, include_tests=include_tests,
+        )
+        lookup = _GraphLookup(store, repo_root)
+        self.live: dict[_Item, GraphNode] = {}
+        for parts in self.summary.values():
+            for item in parts["added"] + parts["changed"]:
+                node = lookup.node(item[1], item[2])
+                if node is not None:
+                    self.live[item] = node
+        self.untested = {item for item, node in self.live.items() if _untested(store, node)}
+        self.svc_of = {
+            node.qualified_name: svc
+            for svc, parts in self.summary.items()
+            for key in ("added", "changed") for item in parts[key]
+            if (node := self.live.get(item)) is not None
+        }
+        self.calls = _calls_between(store, sorted(self.svc_of))
+        self.flows = _flows_through(store, sorted(self.svc_of))
+
+    def header(self, title: str) -> list[str]:
+        lines = [f"%% {title}: changes against {_label(self.base)}"]
+        missing = sum(
+            1 for parts in self.summary.values() for k in ("added", "changed")
+            for item in parts[k] if item not in self.live
+        )
+        if missing:
+            lines.append(f"%% {_count(missing, 'symbol')} not in the graph yet: no calls, "
+                         "flows or test status for them. Run code-review-graph update.")
+        return lines
+
+    def counts(self, svc: str, sep: str = ", ") -> str:
+        parts = self.summary[svc]
+        text = (f"+{len(parts['added'])} new, ~{len(parts['changed'])} changed, "
+                f"-{len(parts['removed'])} removed")
+        live = [item for k in ("added", "changed") for item in parts[k]]
+        gaps = sum(1 for item in live if item in self.untested)
+        unknown = sum(1 for item in live if item not in self.live)
+        extra = []
+        if gaps:
+            extra.append(f"{gaps} without tests")
+        if unknown:
+            extra.append(f"{unknown} not in graph")
+        return text + (sep + ", ".join(extra) if extra else "")
+
+    def item_line(self, node_id: str, mark: str, key: str, item: _Item, prefix: str = "") -> str:
+        text = f"{mark} {prefix}{_label(item[0])}"
+        if item in self.untested:
+            text += "<br/>no tests"
+        elif key != "removed" and item not in self.live:
+            text += "<br/>not in graph"
+        return f'{node_id}["{text}"]:::{key}'
+
+
+def _overview(cs: _ChangeSet, callers: Counter) -> str:
+    sid = _Ids("s")
+    lines = cs.header("overview") + ["flowchart LR"]
+    for svc in sorted(cs.summary):
+        lines.append(f'  {sid(svc)}["{_label(svc)}<br/>{cs.counts(svc, "<br/>")}"]:::changed')
+    for (caller, svc), n in sorted(callers.items()):
+        if svc not in cs.summary:
+            continue
+        if caller not in sid:
+            lines.append(f'  {sid(caller)}["{_label(caller)}"]')
+        arrow = "-->" if caller in cs.summary else "-.->"
+        lines.append(f'  {sid(caller)} {arrow}|"{_count(n, "call")}"| {sid(svc)}')
+    lines.extend(_CHANGE_CLASSES)
+    return "\n".join(lines) + "\n"
+
+
+def _service_view(cs: _ChangeSet, svc: str, max_items: int) -> str:
+    nid = _Ids("n")
+    parts = cs.summary[svc]
+    lines = cs.header(f"service {_label(svc)}") + ["flowchart TB"]
+    lines.append(f'  subgraph main["{_label(svc)}: {cs.counts(svc)}"]')
+    lines.append("    direction TB")
+    drawn: dict[str, str] = {}  # qualified name -> Mermaid id
+    marked: list[str] = []
+    shown = 0
+    for mark, key in _MARKS:
+        for item in sorted(parts[key], key=lambda it: (it not in cs.untested, it)):
+            if shown >= max_items:
+                break
+            node_id = nid(f"{key}\0{item[1]}\0{item[0]}\0{shown}")
+            lines.append("    " + cs.item_line(node_id, mark, key, item))
+            if item in cs.untested:
+                marked.append(node_id)
+            if item in cs.live:
+                drawn.setdefault(cs.live[item].qualified_name, node_id)
+            shown += 1
+    total = sum(len(v) for v in parts.values())
+    if total > shown:
+        lines.append(f'    {nid("more")}["... {total - shown} more"]')
+    lines.append("  end")
+    # Calls inside this service, and to or from changed code in other services.
+    outside: dict[str, str] = {}
+    by_qn = {node.qualified_name: item for item, node in cs.live.items()}
+    for src, dst in cs.calls:
+        if src not in drawn and dst not in drawn:
+            continue
+        ends = []
+        for qn in (src, dst):
+            if qn in drawn:
+                ends.append(drawn[qn])
+                continue
+            other = cs.svc_of.get(qn)
+            if other is None or other == svc:
+                break  # changed code of this service left out past max_items
+            if qn not in outside:
+                item = by_qn[qn]
+                key = "added" if item in cs.summary[other]["added"] else "changed"
+                mark = "+" if key == "added" else "~"
+                outside[qn] = nid(f"out\0{qn}")
+                lines.append("  " + cs.item_line(
+                    outside[qn], mark, key, item, prefix=f"{_label(other)}: ",
+                ))
+                if item in cs.untested:
+                    marked.append(outside[qn])
+            ends.append(outside[qn])
+        if len(ends) == 2:
+            lines.append(f"  {ends[0]} --> {ends[1]}")
+    lines.extend(_CHANGE_CLASSES)
+    if marked:
+        lines.append(_UNTESTED_CLASS)
+        lines.append(f"  class {','.join(marked)} untested")
+    return "\n".join(lines) + "\n"
+
+
+def _flows_view(cs: _ChangeSet, max_flows: int) -> str:
+    nid = _Ids("n")
+    top = sorted(cs.flows.items(), key=lambda f: (-f[1][1], f[1][0], f[0]))[:max_flows]
+    title = f"Flows touched: {len(cs.flows)}"
+    if len(cs.flows) > len(top):
+        title += f", top {len(top)} by criticality"
+    lines = cs.header("flows") + ["flowchart LR", f'  subgraph touched["{title}"]',
+                                  "    direction TB"]
+    for flow_id, (name, crit, members) in top:
+        lines.append(
+            f'    f{flow_id}(["{_label(name)}<br/>criticality {crit:.2f}, '
+            f'{_count(len(members), "changed step")}"])'
+        )
+    lines.append("  end")
+    by_qn = {node.qualified_name: item for item, node in cs.live.items()}
+    used = sorted({qn for _, (_, _, members) in top for qn in members})
+    marked: list[str] = []
+    for svc in sorted({cs.svc_of[qn] for qn in used}):
+        lines.append(f'  subgraph {nid("svc" + chr(0) + svc)}["{_label(svc)}"]')
+        for qn in used:
+            if cs.svc_of[qn] != svc:
+                continue
+            item = by_qn[qn]
+            key = "added" if item in cs.summary[svc]["added"] else "changed"
+            lines.append("    " + cs.item_line(nid(qn), "+" if key == "added" else "~", key, item))
+            if item in cs.untested:
+                marked.append(nid(qn))
+        lines.append("  end")
+    for flow_id, (_, _, members) in top:
+        for qn in sorted(members):
+            lines.append(f"  f{flow_id} -.- {nid(qn)}")
+    lines.extend(_CHANGE_CLASSES[:2])
+    if marked:
+        lines.append(_UNTESTED_CLASS)
+        lines.append(f"  class {','.join(marked)} untested")
+    return "\n".join(lines) + "\n"
+
+
+def changes_diagrams(
     store: GraphStore,
     repo_root: Path,
     changed_files: Iterable[str],
     base: str,
     *,
     depth: int = 2,
-    max_items: int = 10,
-    max_flows: int = 5,
+    max_items: int = 40,
+    max_flows: int = 10,
     include_tests: bool = False,
-) -> str:
-    """What a change adds, changes and removes, per service.
+) -> dict[str, str]:
+    """A diff as several small diagrams, by file stem.
 
-    Inside the diagram: calls between the changed functions, the stored
-    execution flows the change passes through, and the changed functions
-    the graph finds no test for (dashed red border, "no tests").
+    * overview: one box per changed service with its counts, and the calls
+      into each from other services.
+    * service-<name>: one per changed service: what it adds, changes and
+      removes, the calls between changed functions, and the functions the
+      graph finds no test for (dashed red border, "no tests").
+    * flows: the stored execution flows the change passes through, linked to
+      the changed functions they run (only when it touches one).
     """
     files = list(changed_files)
-    summary = _summarize(repo_root, files, base, depth=depth, include_tests=include_tests)
-    if not summary:
-        return f'flowchart LR\n  none["No function or class changes against {_label(base)}"]\n'
+    cs = _ChangeSet(store, repo_root, files, base, depth, include_tests)
+    if not cs.summary:
+        return {"overview": (
+            f'flowchart LR\n  none["No function or class changes against {_label(base)}"]\n'
+        )}
     svcs = _Services(str(repo_root), depth, include_tests)
-    lookup = _GraphLookup(store, repo_root)
-    sid, nid = _Ids("s"), _Ids("n")
-
-    # Graph nodes of everything added or changed (removed code is gone from the graph).
-    live: dict[tuple[str, str, tuple[str, str, str]], GraphNode] = {}
-    for parts in summary.values():
-        for item in parts["added"] + parts["changed"]:
-            node = lookup.node(item[1], item[2])
-            if node is not None:
-                live[item] = node
-    untested = {item for item, node in live.items() if _untested(store, node)}
-
-    lines = [f"%% changes against {_label(base)}", "flowchart LR"]
-    missing = sum(
-        1 for parts in summary.values() for k in ("added", "changed")
-        for item in parts[k] if item not in live
-    )
-    if missing:
-        lines.insert(1, f"%% {_count(missing, 'symbol')} not in the graph yet: no calls, "
-                        "flows or test status for them. Run code-review-graph update.")
-    shown_id: dict[str, str] = {}  # qualified name -> Mermaid id of a drawn item
-    marked: list[str] = []
-    for svc in sorted(summary):
-        parts = summary[svc]
-        counts = (f"+{len(parts['added'])} new, ~{len(parts['changed'])} changed, "
-                  f"-{len(parts['removed'])} removed")
-        gaps = sum(1 for k in ("added", "changed") for item in parts[k] if item in untested)
-        if gaps:
-            counts += f", {gaps} without tests"
-        unknown = sum(1 for k in ("added", "changed") for item in parts[k] if item not in live)
-        if unknown:
-            counts += f", {unknown} not in graph"
-        lines.append(f'  subgraph {sid(svc)}["{_label(svc)}: {counts}"]')
-        lines.append("    direction TB")
-        shown = 0
-        for mark, key in (("+", "added"), ("~", "changed"), ("-", "removed")):
-            # Untested items first, so a long list still shows what needs a test.
-            for item in sorted(parts[key], key=lambda it: (it not in untested, it)):
-                if shown >= max_items:
-                    break
-                node_id = nid(f"{svc}\0{key}\0{item[1]}\0{item[0]}\0{shown}")
-                text = f"{mark} {_label(item[0])}"
-                if item in untested:
-                    text += "<br/>no tests"
-                    marked.append(node_id)
-                elif key != "removed" and item not in live:
-                    text += "<br/>not in graph"
-                lines.append(f'    {node_id}["{text}"]:::{key}')
-                if item in live:
-                    shown_id.setdefault(live[item].qualified_name, node_id)
-                shown += 1
-        total = sum(len(v) for v in parts.values())
-        if total > shown:
-            lines.append(f'    {nid(svc + chr(0) + "more")}["... {total - shown} more"]')
-        lines.append("  end")
-
-    for src, dst in _calls_between(store, sorted(shown_id)):
-        if src in shown_id and dst in shown_id:
-            lines.append(f"  {shown_id[src]} --> {shown_id[dst]}")
-
-    flows = _flows_through(store, sorted({n.qualified_name for n in live.values()}))
-    if flows:
-        top = sorted(flows.items(), key=lambda f: (-f[1][1], f[1][0], f[0]))[:max_flows]
-        title = f"Flows touched: {len(flows)}"
-        if len(flows) > len(top):
-            title += f", top {len(top)} by criticality"
-        lines.append(f'  subgraph touched["{title}"]')
-        lines.append("    direction TB")
-        for flow_id, (name, crit, members) in top:
-            lines.append(
-                f'    f{flow_id}(["{_label(name)}<br/>criticality {crit:.2f}, '
-                f'{_count(len(members), "changed step")}"])'
-            )
-        lines.append("  end")
-        for flow_id, (_, _, members) in top:
-            for qn in sorted(members):
-                if qn in shown_id:
-                    lines.append(f"  f{flow_id} -.- {shown_id[qn]}")
-
-    callers = _callers_of_changed(store, repo_root, files, svcs)
-    declared: set[str] = set()
-    for (caller, svc), n in sorted(callers.items()):
-        if svc in summary and caller not in summary:
-            if caller not in declared:
-                declared.add(caller)
-                lines.append(f'  {sid(caller)}["{_label(caller)}"]')
-            lines.append(f'  {sid(caller)} -.->|"{_count(n, "call")}"| {sid(svc)}')
-    lines.append("  classDef added fill:#e6ffed,stroke:#2da44e")
-    lines.append("  classDef changed fill:#fff8c5,stroke:#bf8700")
-    lines.append("  classDef removed fill:#ffebe9,stroke:#cf222e")
-    if marked:
-        lines.append("  classDef untested stroke:#cf222e,stroke-width:3px,stroke-dasharray:5 5")
-        lines.append(f"  class {','.join(marked)} untested")
-    return "\n".join(lines) + "\n"
+    out = {"overview": _overview(cs, _callers_of_changed(store, repo_root, files, svcs))}
+    stems: set[str] = set()
+    for svc in sorted(cs.summary):
+        stem = f"service-{_slug(svc)}"
+        while stem in stems:
+            stem += "_"
+        stems.add(stem)
+        out[stem] = _service_view(cs, svc, max_items)
+    if cs.flows:
+        out["flows"] = _flows_view(cs, max_flows)
+    return out
 
 
 def _pick_flow(store: GraphStore, flow: Optional[str]) -> Optional[tuple[int, str, list[int]]]:

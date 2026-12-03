@@ -164,10 +164,11 @@ code-review-graph wiki --force                 # Rewrite every page, even unchan
 # A service is a source folder (up to --depth segments, src/lib/packages/... skipped).
 code-review-graph diagram services             # services and the calls/imports between them
 code-review-graph diagram users                # entry points per service and the services their flows reach
-code-review-graph diagram changes --base main  # per service: functions/classes added, changed, removed,
-                                               # calls between them, flows touched, functions without tests
+code-review-graph diagram changes --base main --out DIR  # small diagrams in DIR: overview.mmd (services
+                                               # changed, calls between them), service-<name>.mmd (added,
+                                               # changed, removed, calls, functions without tests), flows.mmd
 code-review-graph diagram flow --flow NAME     # one execution flow (default: the most critical)
-code-review-graph diagram all --out DIR        # every kind as DIR/<kind>.mmd
+code-review-graph diagram all --out DIR        # every kind in DIR (changes in DIR/changes/)
 
 # Multi-repo
 code-review-graph register <path> [--alias name]  # Register a repository
