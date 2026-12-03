@@ -365,7 +365,8 @@ def test_cli_steps_needs_one_entry(steps_repo, tmp_path):
     missing = subprocess.run(cmd, capture_output=True, text=True)
     assert missing.returncode == 2 and "--entry" in missing.stderr
     unknown = subprocess.run([*cmd, "--entry", "nope"], capture_output=True, text=True)
-    assert unknown.returncode == 2 and "no Python function" in unknown.stderr
+    assert unknown.returncode == 2
+    assert "no Python, JavaScript or TypeScript function" in unknown.stderr
     out = tmp_path / "run.mmd"
     ok = subprocess.run([*cmd, "--entry", "run", "--out", str(out)],
                         capture_output=True, text=True)
@@ -406,3 +407,102 @@ def test_sequence_flow_draws_calls_between_components_with_lifelines(tmp_path):
     assert "opt Many? yes" in text and "loop for each part in x" in text
     assert "->>p2: Write one row (save)" in text and "p2-->>p1: row" in text
     assert "p1->>p1" not in text  # calls inside one component draw no arrow
+
+
+JS_API = '''import { save, load } from "../store/db";
+
+/**
+ * Handle a request.
+ * @param parts the parts
+ */
+export async function handle(parts: string[], many: boolean = false): Promise<string> {
+  if (many) {
+    for (const part of parts) {
+      await save(part);
+    }
+  } else {
+    const row = load(parts[0]);
+    if (!row) {
+      throw new Error("missing");
+    }
+  }
+  return "ok";
+}
+'''
+
+JS_DB = '''/** Write one row. */
+export function save(row) {
+  const out = write(row);
+  return out;
+}
+
+/** Read one row. */
+export const load = (key) => {
+  return key;
+};
+
+function write(r) { return r; }
+'''
+
+
+@pytest.fixture()
+def js_repo(tmp_path):
+    repo = tmp_path / "js"
+    (repo / "app").mkdir(parents=True)
+    (repo / "store").mkdir()
+    (repo / "app" / "api.ts").write_text(JS_API)
+    (repo / "store" / "db.js").write_text(JS_DB)
+    _git(repo, "init", "-q")
+    store = GraphStore(repo / ".code-review-graph" / "graph.db")
+    full_build(repo, store)
+    yield repo, store
+    store.close()
+
+
+def test_step_and_sequence_flows_read_typescript_and_javascript(js_repo):
+    from code_review_graph.sequence_flow import sequence_flow
+    from code_review_graph.step_flow import find_function, step_flow
+
+    repo, store = js_repo
+    [node] = find_function(store, "handle")
+    steps = step_flow(store, str(repo), node)
+    assert "Handle a request" in steps and '{"Many?"}' in steps
+    assert '{{"For each part in parts"}}' in steps and "Write one row" in steps
+    assert '"Fail: Error"' in steps and "Read one row" in steps
+    seq = sequence_flow(store, str(repo), node)
+    assert "participant p1 as api.ts" in seq and "as db.js" in seq
+    assert "caller->>p1: Handle a request (handle)" in seq
+    assert "alt Many? yes" in seq and "loop for each part in parts" in seq
+    assert "->>p2: Write one row (save)" in seq and "p2-->>p1: out" in seq
+
+
+def test_js_ast_translates_statements_the_diagrams_walk():
+    import ast
+
+    from code_review_graph.js_ast import function_defs
+
+    src = b'''class Shop {
+  /** Pick a mode. */
+  pick(kind, size = 1) {
+    switch (kind) {
+      case "a": go(); break;
+      default: stop();
+    }
+    for (let i = 0; i < size; i++) { step(i); }
+    try { risky(); } catch (e) { recover(e); } finally { close(); }
+    do { again(); } while (more());
+    items.forEach((x) => hidden(x));
+  }
+}
+'''
+    [(owner, fn)] = function_defs(src, "javascript")
+    assert owner == "Shop" and fn.name == "pick"
+    assert ast.get_docstring(fn) == "Pick a mode."
+    assert [a.arg for a in fn.args.args] == ["kind", "size"] and len(fn.args.defaults) == 1
+    kinds = [type(s).__name__ for s in fn.body[1:]]
+    assert kinds == ["If", "Assign", "While", "Try", "While", "Expr"]
+    calls = {n.func.id for n in ast.walk(fn) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Name)}
+    assert {"go", "stop", "step", "risky", "recover", "close", "again", "more"} <= calls
+    assert "hidden" not in calls  # callbacks stay closed, as Python lambdas do
+

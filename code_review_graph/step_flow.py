@@ -12,7 +12,8 @@ No model is called. The words come from the code:
 * a called function with steps of its own is drawn as a framed stage, its docstring the
   frame's title, down to *depth* levels and while the diagram stays readable.
 
-Python only: other languages have no ``ast`` here to read their statements in order.
+Python, JavaScript and TypeScript: JavaScript and TypeScript bodies are read with Tree-sitter
+into the same ``ast`` nodes (see ``js_ast``); other languages are not drawn.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from typing import Optional
 
 from .change_story import _sentence
 from .graph import GraphNode, GraphStore
+from .js_ast import GRAMMARS, LANGUAGES, function_defs
 from .mermaid import _label
 
 # Diagrams past this many boxes stop opening stages and draw calls as single boxes.
@@ -42,6 +44,8 @@ _UTILITY_CALLERS = 6
 _STAGE_LINES = 60
 _QUESTION_LEN = 60
 _ROLE = re.compile(r":[a-z]+:(?=`)")
+# Languages whose function bodies can be drawn.
+_DRAWN = LANGUAGES | {"python"}
 
 Ends = list[tuple[str, str]]  # open ends of the flow: (node id, label of the next edge)
 
@@ -127,10 +131,18 @@ class _Flow:
         if path not in self._files:
             full = path if os.path.isabs(path) else os.path.join(self.root, path)
             found: Optional[list] = None
-            try:
-                tree = ast.parse(Path(full).read_bytes())
-            except (OSError, SyntaxError, ValueError):
-                tree = None
+            grammar = GRAMMARS.get(os.path.splitext(path)[1].lower())
+            tree: Optional[ast.Module] = None
+            if grammar is not None:
+                try:
+                    found = function_defs(Path(full).read_bytes(), grammar)
+                except OSError:
+                    found = None
+            else:
+                try:
+                    tree = ast.parse(Path(full).read_bytes())
+                except (OSError, SyntaxError, ValueError):
+                    tree = None
             if tree is not None:
                 defs: list = []
 
@@ -150,7 +162,7 @@ class _Flow:
         return self._files[path] or []
 
     def fn(self, node: GraphNode) -> Optional[_Fn]:
-        """The parsed body of a stored Python function, with what it calls by name.
+        """The parsed body of a stored function (Python, JS or TS), with what it calls by name.
 
         The function is found by name in the file as it is now, nearest the stored
         line, so a graph a few edits behind still draws the current code.
@@ -158,7 +170,7 @@ class _Flow:
         if node.qualified_name in self._fns:
             return self._fns[node.qualified_name]
         found: Optional[_Fn] = None
-        if node.language == "python":
+        if node.language in _DRAWN:
             owner = (node.parent_name or "").rsplit(".", 1)[-1]
             defs = [d for o, d in self._defs(node.file_path)
                     if d.name == node.name and (not owner or o == owner)]
@@ -640,13 +652,13 @@ def _raised(exc: Optional[ast.expr]) -> str:
 
 
 def find_function(store: GraphStore, name: str) -> list[GraphNode]:
-    """Stored Python functions called *name* or whose qualified name ends with it."""
+    """Stored functions that can be drawn, called *name* or whose qualified name ends with it."""
     exact = store.get_node(name)
     if exact is not None and exact.kind in _FUNCS:
         return [exact]
     short = name.rsplit(".", 1)[-1]
     nodes = [n for n in store.get_nodes_by_name(short)
-             if n.kind in _FUNCS and n.language == "python" and not n.is_test]
+             if n.kind in _FUNCS and n.language in _DRAWN and not n.is_test]
     if "." in name:
         nodes = [n for n in nodes if n.qualified_name.endswith(name)
                  or n.qualified_name.endswith(name.replace(".", "::"))]
@@ -658,7 +670,8 @@ def step_flow(store: GraphStore, repo_root: str, node: GraphNode, depth: int = 1
     flow = _Flow(store, repo_root, depth)
     fn = flow.fn(node)
     if fn is None:
-        raise ValueError(f"{node.name} is not a Python function this command can read")
+        raise ValueError(f"{node.name} is not a Python, JavaScript or TypeScript function "
+                         "this command can read")
     start = flow._id()
     title = fn.doc or _cap(_words(node.name))
     flow._line("  ", f'{start}(["<b>{_label(node.name)}</b><br/><small>{_label(title)}</small>"])'

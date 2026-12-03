@@ -1,4 +1,6 @@
-"""The sequence diagram of one Python function: which components it calls, in order.
+"""The sequence diagram of one Python, JavaScript or TypeScript function.
+
+Which components it calls, in order.
 
 Built from the source and the stored graph, with no AI. Each module is a component
 (a lifeline), grouped in boxes by service (its folder). A call from one function into
@@ -249,7 +251,8 @@ def sequence_flow(store: GraphStore, repo_root: str, node: GraphNode, depth: int
     seq = _Seq(store, repo_root, depth)
     fn = seq.fn(node)
     if fn is None:
-        raise ValueError(f"{node.name} is not a Python function this checkout can read")
+        raise ValueError(f"{node.name} is not a Python, JavaScript or TypeScript function "
+                         "this checkout can read")
     seq.stack.append(node.qualified_name)
     me = seq._comp(node)
     seq.out.append(f"caller->>{me}: {_text(fn.doc or node.name)} ({node.name})")

@@ -1196,7 +1196,8 @@ def _steps_diagram(store, repo_root: Path, entry: str | None, kind: str) -> str:
         raise SystemExit(2)
     nodes = find_function(store, entry)
     if not nodes:
-        print(f"Error: no Python function named {entry!r} in the graph", file=sys.stderr)
+        print(f"Error: no Python, JavaScript or TypeScript function named {entry!r} "
+              "in the graph", file=sys.stderr)
         raise SystemExit(2)
     if len(nodes) > 1:
         names = "\n  ".join(sorted(n.qualified_name for n in nodes))
@@ -2549,7 +2550,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     diagram_cmd.add_argument(
         "--entry", default=None,
-        help="steps, sequence: the Python function drawn (name, Class.name or "
+        help="steps, sequence: the Python, JS or TS function drawn (name, Class.name or "
              "qualified name)",
     )
     diagram_cmd.add_argument(
