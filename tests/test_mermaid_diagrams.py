@@ -15,7 +15,7 @@ import pytest
 from code_review_graph import mermaid
 from code_review_graph.flows import store_flows, trace_flows
 from code_review_graph.graph import GraphStore
-from code_review_graph.incremental import full_build
+from code_review_graph.incremental import full_build, incremental_update
 
 PAYMENTS = '''\
 def charge(amount):
@@ -115,11 +115,44 @@ def test_changes_diagram_counts_new_changed_and_removed(built):
         "added": ["capture"], "changed": ["validate"], "removed": ["refund"],
     }}
     text = mermaid.changes_diagram(store, repo, ["src/payments/api.py"], "HEAD")
-    assert '"payments: +1 new, ~1 changed, -1 removed"' in text
-    assert '["+ capture"]:::added' in text
+    assert '"payments: +1 new, ~1 changed, -1 removed, 1 without tests, 1 not in graph"' in text
+    assert '["+ capture<br/>not in graph"]:::added' in text  # the graph is not updated yet
+    assert "not in the graph yet" in text
     assert '["- refund"]:::removed' in text
     callers = [line for line in text.splitlines() if line.strip().endswith('["orders"]')]
     assert len(callers) <= 1  # a caller service is declared once
+
+
+def _node_id(text: str, label: str) -> str:
+    return next(
+        line.split("[", 1)[0].strip() for line in text.splitlines()
+        if f'["{label}' in line
+    )
+
+
+def test_changes_diagram_shows_calls_flows_and_functions_without_tests(built):
+    repo, store = built
+    api = repo / "src" / "payments" / "api.py"
+    api.write_text(PAYMENTS.replace(
+        "    return validate(amount)", "    return validate(capture(amount))",
+    ) + "\n\ndef capture(amount):\n    return amount\n")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_api.py").write_text(
+        "from src.payments.api import validate\n\n\n"
+        "def test_validate():\n    assert validate(1)\n"
+    )
+    _git(repo, "add", ".")
+    incremental_update(repo, store, base="HEAD")
+    store_flows(store, trace_flows(store))
+    text = mermaid.changes_diagram(store, repo, ["src/payments/api.py"], "HEAD")
+    assert "not in graph" not in text
+    capture = _node_id(text, "+ capture<br/>no tests")
+    charge = _node_id(text, "~ charge")
+    assert f"  {charge} --> {capture}" in text.splitlines()  # call between changed code
+    assert "without tests" in text and "classDef untested" in text
+    assert f"class {capture} untested" in text
+    assert 'subgraph touched["Flows touched: ' in text
+    assert any(line.strip().endswith(f"-.- {capture}") for line in text.splitlines())
 
 
 def test_changes_diagram_rejects_unsafe_base(built):
