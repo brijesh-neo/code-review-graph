@@ -302,3 +302,72 @@ def test_cli_changes_writes_overview_and_flows_and_detail_on_request(built, tmp_
     assert result.returncode == 0, result.stderr
     assert (out / "overview.mmd").exists() and list(out.glob("flow-1-*.mmd"))
     assert (out / "detail" / "service-payments.mmd").exists()
+
+
+STEPS = '''\
+def load(path):
+    """Read the settings file."""
+    return open(path).read()
+
+
+def check(text):
+    """Reject settings with no name."""
+    return "name" in text
+
+
+def save(text):
+    """Write the settings back."""
+    print(text)
+
+
+def run(path, dry_run=False):
+    """Update the settings."""
+    text = load(path)
+    if not check(text):
+        raise ValueError("no name")
+    for line in text.splitlines():
+        save(line)
+    if dry_run:
+        return None
+    save(text)
+'''
+
+
+@pytest.fixture()
+def steps_repo(tmp_path):
+    repo = tmp_path / "steps"
+    repo.mkdir()
+    (repo / "settings.py").write_text(STEPS)
+    _git(repo, "init", "-q")
+    store = GraphStore(repo / ".code-review-graph" / "graph.db")
+    full_build(repo, store)
+    yield repo, store
+    store.close()
+
+
+def test_step_flow_labels_steps_by_docstring_and_draws_decisions_loops_and_exits(steps_repo):
+    from code_review_graph.step_flow import find_function, step_flow
+
+    repo, store = steps_repo
+    [node] = find_function(store, "run")
+    text = step_flow(store, str(repo), node)
+    assert text.startswith("---") and "flowchart TD" in text
+    assert "Read the settings file" in text and "<small>load</small>" in text
+    assert '{"Check?"}' in text and '|"no"| n4' in text and 'n4(["Fail: ValueError"])' in text
+    assert "{{" in text and '-.->|"next"|' in text  # the loop and its back edge
+    assert ":::stop" in text and ":::done" in text
+    assert text.index("Read the settings file") < text.index("Write the settings back")
+
+
+def test_cli_steps_needs_one_entry(steps_repo, tmp_path):
+    repo, _ = steps_repo
+    cmd = [sys.executable, "-m", "code_review_graph", "diagram", "steps", "--repo", str(repo)]
+    missing = subprocess.run(cmd, capture_output=True, text=True)
+    assert missing.returncode == 2 and "--entry" in missing.stderr
+    unknown = subprocess.run([*cmd, "--entry", "nope"], capture_output=True, text=True)
+    assert unknown.returncode == 2 and "no Python function" in unknown.stderr
+    out = tmp_path / "run.mmd"
+    ok = subprocess.run([*cmd, "--entry", "run", "--out", str(out)],
+                        capture_output=True, text=True)
+    assert ok.returncode == 0, ok.stderr
+    assert "Read the settings file" in out.read_text()
