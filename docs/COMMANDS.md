@@ -171,6 +171,8 @@ code-review-graph diagram changes --base main --out DIR  # DIR/overview.mmd: one
 code-review-graph diagram changes --update --untracked   # update the graph first; include untracked files
 code-review-graph diagram changes --detail --out DIR     # also DIR/detail/: every changed symbol by service
 code-review-graph diagram flow --flow NAME     # one execution flow (default: the most critical)
+code-review-graph diagram sequence --entry NAME  # the calls one Python function makes between components
+                                               # (modules as lifelines, boxed by service folder), in order
 code-review-graph diagram steps --entry NAME   # the steps one Python function takes: calls named by
                                                # their docstrings, ifs as diamonds, loops, exits; big
                                                # callees framed as stages

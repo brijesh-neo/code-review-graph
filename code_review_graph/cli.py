@@ -13,7 +13,7 @@ Usage:
     code-review-graph mcp [--auto-watch]
     code-review-graph visualize
     code-review-graph wiki
-    code-review-graph diagram {services,users,changes,flow,steps,all} [--out PATH] [--base BASE]
+    code-review-graph diagram {services,users,changes,flow,steps,sequence,all} [--out PATH]
     code-review-graph detect-changes [--base BASE] [--brief]
     code-review-graph register <path> [--alias name]
     code-review-graph unregister <path_or_alias>
@@ -197,7 +197,7 @@ _BANNER_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("docs", "Show one section of the reference docs"),
         ("visualize", "Draw the graph as an interactive page"),
         ("wiki", "Write a Markdown wiki from the graph"),
-        ("diagram", "Write Mermaid diagrams: services, users, changes, flow, steps"),
+        ("diagram", "Write Mermaid diagrams: services, users, changes, flow, steps, sequence"),
         ("context-history", "Show the saved-context log"),
     )),
     ("Serve and more", (
@@ -1183,12 +1183,16 @@ def _print_tool_result(args, result, repo_root: "Path | None") -> None:
     print(encode(drop_repeated_fields(result)))
 
 
-def _steps_diagram(store, repo_root: Path, entry: str | None) -> str:
-    """The step flow of the one function --entry names; exits 2 when it names none or several."""
+def _steps_diagram(store, repo_root: Path, entry: str | None, kind: str) -> str:
+    """The steps or sequence diagram of the one function --entry names.
+
+    Exits 2 when --entry names no function or several.
+    """
+    from .sequence_flow import sequence_flow
     from .step_flow import find_function, step_flow
 
     if not entry:
-        print("Error: diagram steps needs --entry FUNCTION", file=sys.stderr)
+        print(f"Error: diagram {kind} needs --entry FUNCTION", file=sys.stderr)
         raise SystemExit(2)
     nodes = find_function(store, entry)
     if not nodes:
@@ -1200,7 +1204,8 @@ def _steps_diagram(store, repo_root: Path, entry: str | None) -> str:
               file=sys.stderr)
         raise SystemExit(2)
     try:
-        return step_flow(store, str(repo_root), nodes[0])
+        draw = sequence_flow if kind == "sequence" else step_flow
+        return draw(store, str(repo_root), nodes[0])
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
@@ -1229,8 +1234,8 @@ def _run_diagram(args, repo_root: Path, store) -> None:
             return {kind: mermaid.flow_diagram(
                 store, repo_root, flow=args.flow, depth=args.depth,
             )}
-        if kind == "steps":
-            return {kind: _steps_diagram(store, repo_root, args.entry)}
+        if kind in ("steps", "sequence"):
+            return {kind: _steps_diagram(store, repo_root, args.entry, kind)}
         from .incremental import DEFAULT_REVIEW_BASE, discover_review_changes
 
         notes: list[str] = []
@@ -2519,11 +2524,11 @@ def build_parser() -> argparse.ArgumentParser:
     # diagram
     diagram_cmd = sub.add_parser(
         "diagram",
-        help="Write Mermaid (.mmd) diagrams: services, users, changes, flow, steps",
+        help="Write Mermaid (.mmd) diagrams: services, users, changes, flow, steps, sequence",
     )
     diagram_cmd.add_argument(
         "kind",
-        choices=["services", "users", "changes", "flow", "steps", "all"],
+        choices=["services", "users", "changes", "flow", "steps", "sequence", "all"],
         help="Which diagram to draw (all writes every kind into --out as a directory)",
     )
     diagram_cmd.add_argument(
@@ -2544,7 +2549,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     diagram_cmd.add_argument(
         "--entry", default=None,
-        help="steps: the Python function whose steps are drawn (name, Class.name or "
+        help="steps, sequence: the Python function drawn (name, Class.name or "
              "qualified name)",
     )
     diagram_cmd.add_argument(

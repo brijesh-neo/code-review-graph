@@ -371,3 +371,38 @@ def test_cli_steps_needs_one_entry(steps_repo, tmp_path):
                         capture_output=True, text=True)
     assert ok.returncode == 0, ok.stderr
     assert "Read the settings file" in out.read_text()
+
+
+def test_sequence_flow_draws_calls_between_components_with_lifelines(tmp_path):
+    from code_review_graph.sequence_flow import sequence_flow
+    from code_review_graph.step_flow import find_function
+
+    repo = tmp_path / "seq"
+    (repo / "app").mkdir(parents=True)
+    (repo / "store").mkdir()
+    (repo / "store" / "db.py").write_text(
+        'def save(row):\n    """Write one row."""\n    print(row)\n    print(row)\n'
+        '    return row\n'
+    )
+    (repo / "app" / "api.py").write_text(
+        "from store.db import save\n\n\n"
+        'def _clean(x):\n    """Tidy the input."""\n    y = x.strip()\n    return save(y)\n\n\n'
+        'def handle(x, many=False):\n    """Handle a request."""\n'
+        "    if many:\n        for part in x:\n            save(part)\n"
+        "    return _clean(x)\n"
+    )
+    _git(repo, "init", "-q")
+    store = GraphStore(repo / ".code-review-graph" / "graph.db")
+    try:
+        full_build(repo, store)
+        [node] = find_function(store, "handle")
+        text = sequence_flow(store, str(repo), node)
+    finally:
+        store.close()
+    assert "sequenceDiagram" in text
+    assert "participant p1 as api.py" in text and "as db.py" in text
+    assert "box " in text  # components grouped by service folder
+    assert "caller->>p1: Handle a request (handle)" in text
+    assert "opt Many? yes" in text and "loop for each part in x" in text
+    assert "->>p2: Write one row (save)" in text and "p2-->>p1: row" in text
+    assert "p1->>p1" not in text  # calls inside one component draw no arrow
