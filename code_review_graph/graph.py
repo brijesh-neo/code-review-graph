@@ -6065,7 +6065,14 @@ class GraphStore:
         try:
             token = stage_job(*args, fields, **kwargs)
             try:
-                row = self._conn.execute("SELECT crg_run(?)", (token,)).fetchone()
+                # The transaction is fresh, so the job may split whole-table
+                # reads across read-only connections (an older crg_fast
+                # takes the token alone).
+                if getattr(crg_fast, "RUN_FRESH", 0):
+                    sql, params = "SELECT crg_run(?, 1)", (token,)
+                else:
+                    sql, params = "SELECT crg_run(?)", (token,)
+                row = self._conn.execute(sql, params).fetchone()
             except BaseException:
                 crg_fast.discard_job(token)
                 raise

@@ -12,14 +12,118 @@
 
 use std::sync::{Arc, Mutex};
 
+use libsqlite3_sys as ffi;
 use pyo3::prelude::*;
 
-use crate::resolve::{CodecFields, Fail, HashMap, HashSet, Rows, paths_from, run_job};
+use crate::pathcodec::Paths;
+
+use crate::resolve::{CodecFields, Fail, HashMap, HashSet, R, Rows, paths_from, run_job};
 use crate::sqlite_ext::stage;
 
 /// The two candidate orders `_CANDIDATE_ORDERS` names; nothing else reaches
 /// the SQL text.
 const ORDERS: [(&str, &str); 2] = [("kind", "kind, id"), ("id", "id")];
+
+/// Up to this many files, ids and names, `stage_entry_scan` looks the
+/// candidates and their callers up by index instead of reading every node and
+/// CALLS edge.
+const MAX_LOOKUPS: usize = 20_000;
+
+const CANDIDATE_COLUMNS: &str =
+    "id, kind, name, qualified_name, file_path, language, is_test, extra";
+
+/// The candidates among *among* (stored file paths, ids, stored qualified
+/// names) and whether each has a caller, as the whole-graph reads of
+/// `stage_entry_scan` find them: the same rows (SQLite's `=` is the `IN (...)`
+/// comparison), sorted by the same key (`kind` compares as BINARY text, byte
+/// by byte, like `str`), and a candidate is called when some CALLS edge
+/// targets its stored qualified name, its source matched to a node as the
+/// JOIN matches it.
+fn among_by_lookup(
+    db: *mut ffi::sqlite3,
+    paths: &Paths,
+    among: &(HashSet<String>, HashSet<i64>, HashSet<String>),
+    order: &str,
+) -> R<Vec<Candidate>> {
+    let (files, ids, names) = among;
+    // id -> the candidate and its stored qualified name.
+    let mut found: HashMap<i64, (Candidate, String)> = HashMap::default();
+    let mut read = |rows: &Rows| -> R<()> {
+        while rows.step()? {
+            let id = rows.int(0)?;
+            if found.contains_key(&id) {
+                continue;
+            }
+            let stored_qn = rows.stored(3)?.ok_or(Fail::Back)?.to_owned();
+            found.insert(
+                id,
+                ((
+                    id,
+                    rows.req(1)?,
+                    rows.req(2)?,
+                    rows.req(3)?,
+                    rows.req(4)?,
+                    rows.text(5)?,
+                    rows.truthy(6)?,
+                    rows.text(7)?,
+                    false,
+                    false,
+                ), stored_qn),
+            );
+        }
+        rows.reset();
+        Ok(())
+    };
+    for (column, values) in [("file_path", files), ("qualified_name", names)] {
+        let rows = Rows::new(
+            db,
+            &format!(
+                "SELECT {CANDIDATE_COLUMNS} FROM nodes \
+                 WHERE {column} = ?1 AND kind IN ('Function', 'Test')"
+            ),
+            paths,
+        )?;
+        for value in values {
+            rows.bind_text(1, value)?;
+            read(&rows)?;
+        }
+    }
+    let rows = Rows::new(
+        db,
+        &format!(
+            "SELECT {CANDIDATE_COLUMNS} FROM nodes WHERE id = ?1 AND kind IN ('Function', 'Test')"
+        ),
+        paths,
+    )?;
+    for &id in ids {
+        rows.bind_int(1, id)?;
+        read(&rows)?;
+    }
+    drop(rows);
+    let mut candidates: Vec<(Candidate, String)> = found.into_values().collect();
+    if order == "kind" {
+        candidates.sort_unstable_by(|(a, _), (b, _)| (a.1.as_str(), a.0).cmp(&(b.1.as_str(), b.0)));
+    } else {
+        candidates.sort_unstable_by_key(|(c, _)| c.0);
+    }
+    let callers = Rows::new(
+        db,
+        "SELECT n.kind IS NULL OR n.kind != 'File', \
+         n.kind IS NULL OR (n.kind != 'File' AND n.is_test = 0) \
+         FROM edges e LEFT JOIN nodes n ON n.qualified_name = e.source_qualified \
+         WHERE e.target_qualified = ?1 AND e.kind = 'CALLS'",
+        paths,
+    )?;
+    for (candidate, stored_qn) in &mut candidates {
+        callers.bind_text(1, stored_qn)?;
+        while callers.step()? {
+            candidate.8 |= callers.truthy(0)?;
+            candidate.9 |= callers.truthy(1)?;
+        }
+        callers.reset();
+    }
+    Ok(candidates.into_iter().map(|(candidate, _)| candidate).collect())
+}
 
 /// id, kind, name, qualified name, file path, language, is_test, extra, called
 /// by a non-File caller, called by a non-File caller outside test code.
@@ -68,6 +172,14 @@ pub fn stage_entry_scan(order: String, among: Option<Among>, codec: CodecFields)
                     names.iter().map(|n| paths.strip(n).into_owned()).collect();
                 (files, ids, names)
             });
+            if let Some(among) = &among {
+                if among.0.len() + among.1.len() + among.2.len() <= MAX_LOOKUPS {
+                    let candidates = among_by_lookup(db, &paths, among, &order)?;
+                    let count = candidates.len() as i64;
+                    *filled.lock().map_err(|_| Fail::Back)? = Some(candidates);
+                    return Ok(count);
+                }
+            }
             let rows = Rows::new(
                 db,
                 &format!(

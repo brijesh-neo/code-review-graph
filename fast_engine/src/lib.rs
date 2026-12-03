@@ -32,6 +32,7 @@ mod pyjson;
 mod pathcodec;
 mod resolve;
 mod communities;
+mod shards;
 mod flows;
 mod leiden;
 mod entry_points;
@@ -408,6 +409,8 @@ fn static_dead_guard(root: tree_sitter::Node<'_>, node: tree_sitter::Node<'_>, s
 #[pymodule]
 fn crg_fast(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Parser>()?;
+    // `crg_run(token, 1)`: the job starts in a fresh IMMEDIATE transaction.
+    module.add("RUN_FRESH", 1)?;
     module.add_class::<Tree>()?;
     module.add_class::<Node>()?;
     module.add_function(wrap_pyfunction!(discover::regular_text_files, module)?)?;

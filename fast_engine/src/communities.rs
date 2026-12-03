@@ -372,10 +372,9 @@ fn detect(db: *mut ffi::sqlite3, paths: &Paths, nodes: &[Node], min_size: usize)
             None => qn_to_idx.get(paths.restore(raw).as_ref()).copied(),
         }
     };
-    let mut internal = vec![0u64; pending.len()];
-    let mut external = vec![0u64; pending.len()];
-    if !pending.is_empty() {
-        let edges = Rows::new(db, "SELECT kind, source_qualified, target_qualified FROM edges", paths)?;
+    let count = |edges: &Rows| -> R<(Vec<u64>, Vec<u64>)> {
+        let mut internal = vec![0u64; pending.len()];
+        let mut external = vec![0u64; pending.len()];
         while edges.step()? {
             let sc = match edges.stored(1)? {
                 Some(raw) => lookup(raw),
@@ -396,6 +395,34 @@ fn detect(db: *mut ffi::sqlite3, paths: &Paths, nodes: &[Node], min_size: usize)
                         external[t] += 1;
                     }
                 }
+            }
+        }
+        Ok((internal, external))
+    };
+    let mut internal = vec![0u64; pending.len()];
+    let mut external = vec![0u64; pending.len()];
+    if !pending.is_empty() {
+        // Counts add up, so the parts of a sharded read sum to one scan's.
+        let parts = match crate::shards::plan(db, "edges")? {
+            Some(plan) => crate::shards::scan(
+                &plan,
+                "SELECT kind, source_qualified, target_qualified FROM edges \
+                 WHERE id BETWEEN ?1 AND ?2",
+                paths,
+                count,
+            )?,
+            None => {
+                let edges =
+                    Rows::new(db, "SELECT kind, source_qualified, target_qualified FROM edges", paths)?;
+                vec![count(&edges)?]
+            }
+        };
+        for (part_internal, part_external) in parts {
+            for (total, part) in internal.iter_mut().zip(part_internal) {
+                *total += part;
+            }
+            for (total, part) in external.iter_mut().zip(part_external) {
+                *total += part;
             }
         }
     }
