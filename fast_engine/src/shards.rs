@@ -68,22 +68,36 @@ fn same_snapshot(db: *mut ffi::sqlite3) -> bool {
     })
 }
 
-pub fn plan(db: *mut ffi::sqlite3, table: &str) -> R<Option<Plan>> {
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8)
+}
+
+/// The database file a new read-only connection reads exactly what *db*
+/// reads from, or `None` when reads must stay on *db*.
+pub fn snapshot_file(db: *mut ffi::sqlite3) -> Option<CString> {
     if std::env::var_os("CRG_FAST_SHARDS").is_some_and(|v| v == "0") {
-        return Ok(None);
+        return None;
     }
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
-    if threads < 2 || !same_snapshot(db) {
-        return Ok(None);
+    if threads() < 2 || !same_snapshot(db) {
+        return None;
     }
     let name = unsafe { ffi::sqlite3_db_filename(db, c"main".as_ptr()) };
     if name.is_null() {
-        return Ok(None);
+        return None;
     }
     let path = unsafe { CStr::from_ptr(name) }.to_owned();
-    if path.as_bytes().is_empty() {
-        return Ok(None);
-    }
+    (!path.as_bytes().is_empty()).then_some(path)
+}
+
+/// Runs *job* on a new read-only connection to *path*.
+pub fn on_own_conn<T>(path: &CStr, job: impl FnOnce(*mut ffi::sqlite3) -> R<T>) -> R<T> {
+    let conn = open(path)?;
+    job(conn.0)
+}
+
+pub fn plan(db: *mut ffi::sqlite3, table: &str) -> R<Option<Plan>> {
+    let Some(path) = snapshot_file(db) else { return Ok(None) };
+    let threads = threads();
     let stmt = Stmt::prepare(db, &format!("SELECT min(id), max(id) FROM {table}"))
         .map_err(Fail::Sql)?;
     let (low, high) = unsafe {

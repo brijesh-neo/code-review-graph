@@ -332,8 +332,16 @@ pub struct Context {
     raw_imports: HashMap<String, HashMap<String, String>>,
 }
 
-impl Context {
-    pub fn build(db: *mut ffi::sqlite3, paths: &Paths) -> R<Context> {
+/// The node rows [`Context`] works from.
+pub struct NodeTables {
+    node_lookup: HashMap<String, Vec<(String, String)>>,
+    parent_lookup: HashMap<String, Option<String>>,
+    ruby_nodes: HashSet<String>,
+    language_lookup: HashMap<String, String>,
+}
+
+impl NodeTables {
+    pub fn read(db: *mut ffi::sqlite3, paths: &Paths) -> R<NodeTables> {
         let mut node_lookup: HashMap<String, Vec<(String, String)>> = HashMap::default();
         let mut parent_lookup = HashMap::default();
         let mut ruby_nodes = HashSet::default();
@@ -360,8 +368,15 @@ impl Context {
             }
             parent_lookup.insert(qualified, parent);
         }
-        let (import_targets, ambiguous_imports, raw_imports) = import_evidence(db, paths)?;
-        Ok(Context {
+        Ok(NodeTables { node_lookup, parent_lookup, ruby_nodes, language_lookup })
+    }
+}
+
+impl Context {
+    fn new(nodes: NodeTables, evidence: Evidence) -> Context {
+        let NodeTables { node_lookup, parent_lookup, ruby_nodes, language_lookup } = nodes;
+        let (import_targets, ambiguous_imports, raw_imports) = evidence;
+        Context {
             node_lookup,
             parent_lookup,
             import_targets,
@@ -369,7 +384,7 @@ impl Context {
             ruby_nodes,
             language_lookup,
             raw_imports,
-        })
+        }
     }
 
     /// `parent_lookup.get(q)`, None for a missing key and for NULL alike.
@@ -383,6 +398,39 @@ type Evidence = (
     HashMap<String, HashSet<String>>,
     HashMap<String, HashMap<String, String>>,
 );
+
+/// The node tables (when *nodes*), the import evidence and the inheritance
+/// tables. The three reads are independent; when another connection reads
+/// what *db* reads (`shards::snapshot_file`), the last two run on their own
+/// threads and connections while *db* reads the nodes.
+fn read_evidence(
+    db: *mut ffi::sqlite3,
+    paths: &Paths,
+    nodes: bool,
+) -> R<(Option<NodeTables>, Evidence, InheritanceTables)> {
+    let Some(file) = crate::shards::snapshot_file(db) else {
+        let node_tables = if nodes { Some(NodeTables::read(db, paths)?) } else { None };
+        return Ok((node_tables, import_evidence(db, paths)?, InheritanceTables::read(db, paths)?));
+    };
+    let file = file.as_c_str();
+    std::thread::scope(|scope| {
+        let evidence = scope
+            .spawn(move || crate::shards::on_own_conn(file, |conn| import_evidence(conn, paths)));
+        let tables = scope.spawn(move || {
+            crate::shards::on_own_conn(file, |conn| InheritanceTables::read(conn, paths))
+        });
+        let node_tables = if nodes { Some(NodeTables::read(db, paths)) } else { None };
+        let evidence = evidence.join().unwrap_or(Err(Fail::Back));
+        let tables = tables.join().unwrap_or(Err(Fail::Back));
+        Ok((node_tables.transpose()?, evidence?, tables?))
+    })
+}
+
+/// [`Context`] and the [`InheritanceTables`] beside it.
+fn read_context(db: *mut ffi::sqlite3, paths: &Paths) -> R<(Context, InheritanceTables)> {
+    let (nodes, evidence, tables) = read_evidence(db, paths, true)?;
+    Ok((Context::new(nodes.ok_or(Fail::Back)?, evidence), tables))
+}
 
 /// `GraphStore._import_evidence`.
 fn import_evidence(db: *mut ffi::sqlite3, paths: &Paths) -> R<Evidence> {
@@ -597,13 +645,20 @@ pub struct Inheritance<'c> {
     inherited: RefCell<HashMap<(String, String), Option<String>>>,
 }
 
-impl<'c> Inheritance<'c> {
-    pub fn build(
-        db: *mut ffi::sqlite3,
-        paths: &Paths,
-        imports: &'c HashMap<String, HashSet<String>>,
-        raw_imports: &'c HashMap<String, HashMap<String, String>>,
-    ) -> R<Inheritance<'c>> {
+/// The class, method and INHERITS rows [`Inheritance`] works from.
+pub struct InheritanceTables {
+    classes: HashMap<String, ClassInfo>,
+    by_name: HashMap<String, Vec<String>>,
+    java_fqcn: HashMap<String, Option<String>>,
+    java_package: HashMap<String, String>,
+    php_namespaces: HashMap<String, HashSet<String>>,
+    php_fqn: HashMap<String, Option<String>>,
+    methods: HashMap<(String, String), String>,
+    raw_parents: HashMap<String, Vec<(String, Dict)>>,
+}
+
+impl InheritanceTables {
+    pub fn read(db: *mut ffi::sqlite3, paths: &Paths) -> R<InheritanceTables> {
         let mut classes: HashMap<String, ClassInfo> = HashMap::default();
         // Insertion order of `_classes`, for the PHP pass below.
         let mut class_order: Vec<String> = Vec::new();
@@ -711,7 +766,36 @@ impl<'c> Inheritance<'c> {
         }
         drop(rows);
 
-        Ok(Inheritance {
+        Ok(InheritanceTables {
+            classes,
+            by_name,
+            java_fqcn,
+            java_package,
+            php_namespaces,
+            php_fqn,
+            methods,
+            raw_parents,
+        })
+    }
+}
+
+impl<'c> Inheritance<'c> {
+    pub fn new(
+        tables: InheritanceTables,
+        imports: &'c HashMap<String, HashSet<String>>,
+        raw_imports: &'c HashMap<String, HashMap<String, String>>,
+    ) -> Inheritance<'c> {
+        let InheritanceTables {
+            classes,
+            by_name,
+            java_fqcn,
+            java_package,
+            php_namespaces,
+            php_fqn,
+            methods,
+            raw_parents,
+        } = tables;
+        Inheritance {
             imports,
             raw_imports,
             classes,
@@ -724,7 +808,7 @@ impl<'c> Inheritance<'c> {
             raw_parents,
             parents: RefCell::new(HashMap::default()),
             inherited: RefCell::new(HashMap::default()),
-        })
+        }
     }
 
     pub fn is_class(&self, qualified: &str) -> bool {
@@ -1389,10 +1473,9 @@ pub fn stage_bare_resolve(
     let paths = paths_from(codec);
     stage(Box::new(move |db| {
         run_job(|| {
-            let context = Context::build(db, &paths)?;
-            let inheritance = Inheritance::build(
-                db, &paths, &context.import_targets, &context.raw_imports,
-            )?;
+            let (context, tables) = read_context(db, &paths)?;
+            let inheritance =
+                Inheritance::new(tables, &context.import_targets, &context.raw_imports);
             let (updates, resolved) =
                 plan_pass(
                     db, &paths, &context, &inheritance, &kind, target_endpoint, scope_floor,
@@ -1415,10 +1498,9 @@ pub fn stage_bare_resolve_pair(codec: CodecFields, scope_floor: Option<i64>) -> 
     let paths = paths_from(codec);
     stage(Box::new(move |db| {
         run_job(|| {
-            let context = Context::build(db, &paths)?;
-            let inheritance = Inheritance::build(
-                db, &paths, &context.import_targets, &context.raw_imports,
-            )?;
+            let (context, tables) = read_context(db, &paths)?;
+            let inheritance =
+                Inheritance::new(tables, &context.import_targets, &context.raw_imports);
             let (updates, calls) = plan_pass(
                 db, &paths, &context, &inheritance, "CALLS", true, scope_floor,
             )?;
@@ -1623,8 +1705,8 @@ fn finish_inherited(
     if work.is_empty() {
         return Ok(Vec::new());
     }
-    let (imports, _, raw_imports) = import_evidence(db, paths)?;
-    let inheritance = Inheritance::build(db, paths, &imports, &raw_imports)?;
+    let (_, (imports, _, raw_imports), tables) = read_evidence(db, paths, false)?;
+    let inheritance = Inheritance::new(tables, &imports, &raw_imports);
     let mut moves = Vec::new();
     let mut reverts = Vec::new();
     for w in work {
