@@ -6109,13 +6109,26 @@ class GraphStore:
         memo = getattr(self, "_all_files_memo", None)
         if memo is not None and memo[0] == key:
             return list(memo[1])
+        # Each table's distinct paths come from seeking its file_path index
+        # once per path (a skip scan), not from reading every row; a node
+        # path counts when any node in it is not virtual.
         rows = conn.execute(
-            "SELECT file_path FROM nodes "
-            "WHERE extra IS NULL "
+            "WITH RECURSIVE "
+            "node_paths(p) AS ("
+            "SELECT min(file_path) FROM nodes UNION ALL "
+            "SELECT (SELECT min(file_path) FROM nodes WHERE file_path > p) "
+            "FROM node_paths WHERE p IS NOT NULL), "
+            "edge_paths(p) AS ("
+            "SELECT min(file_path) FROM edges UNION ALL "
+            "SELECT (SELECT min(file_path) FROM edges WHERE file_path > p) "
+            "FROM edge_paths WHERE p IS NOT NULL) "
+            "SELECT p AS file_path FROM node_paths WHERE p IS NOT NULL AND EXISTS ("
+            "SELECT 1 FROM nodes WHERE file_path = p AND ("
+            "extra IS NULL "
             "OR json_valid(extra) = 0 "
-            "OR COALESCE(json_extract(extra, '$.virtual'), 0) != 1 "
+            "OR COALESCE(json_extract(extra, '$.virtual'), 0) != 1)) "
             "UNION "
-            "SELECT file_path FROM edges "
+            "SELECT p FROM edge_paths WHERE p IS NOT NULL "
             "ORDER BY file_path"
         ).fetchall()
         # Sorted again after restoring: stored ``./`` paths order apart from

@@ -1719,7 +1719,12 @@ def _find_content_mismatches(
     native = _native_hash_files()
     if native is not None and len(stored) >= _NATIVE_DISCOVERY_MIN:
         staged: list[tuple[str, str, str, str]] = []
+        prefix = _plain_root_prefix(repo_root)
         for stored_path, stored_hash in stored.items():
+            plain = _split_below(stored_path, prefix)
+            if plain is not None:
+                staged.append((stored_path, stored_hash, plain, stored_path))
+                continue
             path = Path(stored_path)
             if not path.is_absolute():
                 path = repo_root / path
@@ -3001,6 +3006,35 @@ def _plain_relative(rel_path: str) -> bool:
     )
 
 
+def _plain_root_prefix(repo_root: Path) -> str | None:
+    """*repo_root* and a slash, when paths below it may be split as text.
+
+    For a POSIX root that ``os.path.normpath`` leaves as it is, a stored path
+    spelled as that prefix and a :func:`_plain_relative` rest is already in
+    the spelling ``Path`` gives it, so the rest is exactly what
+    :func:`_relative_posix` returns for it. ``None`` where that does not hold.
+    """
+    if os.name != "posix":
+        return None
+    root_text = str(repo_root)
+    if (
+        not root_text.startswith("/")
+        or root_text.startswith("//")
+        or root_text == "/"
+        or os.path.normpath(root_text) != root_text
+    ):
+        return None
+    return root_text + "/"
+
+
+def _split_below(stored: str, prefix: str | None) -> str | None:
+    """The plain relative rest of *stored* below *prefix*, or ``None``."""
+    if prefix is None or not stored.startswith(prefix):
+        return None
+    rest = stored[len(prefix):]
+    return rest if _plain_relative(rest) else None
+
+
 def _linked_directory(root: str, directory: str, seen: dict[str, bool]) -> bool:
     """Whether *directory* (POSIX, relative to *root*) or an ancestor is a link.
 
@@ -3017,7 +3051,7 @@ def _linked_directory(root: str, directory: str, seen: dict[str, bool]) -> bool:
     return answer
 
 
-def _regular_not_link(path: Path) -> bool:
+def _regular_not_link(path: str | Path) -> bool:
     """``path.is_file() and not path.is_symlink()`` with one ``lstat``."""
     try:
         return stat.S_ISREG(os.lstat(path).st_mode)
@@ -3125,15 +3159,22 @@ def _reconcile_stale_files(
         # The memoised link check spells paths as the root and the relative
         # path joined; it stands in only where normpath changes neither.
         plain_root = posix and os.path.normpath(root_text) == root_text
+        prefix = _plain_root_prefix(repo_root)
         for stored_file in stored_files:
-            path = Path(stored_file)
-            try:
-                relative = (
-                    _relative_posix(path, repo_root) if posix
-                    else str(path.relative_to(repo_root))
-                )
-            except ValueError:
-                continue
+            plain = _split_below(stored_file, prefix)
+            path: str | Path
+            if plain is not None:
+                # Already the spelling ``Path`` gives it (see _plain_root_prefix).
+                path, relative = stored_file, plain
+            else:
+                path = Path(stored_file)
+                try:
+                    relative = (
+                        _relative_posix(path, repo_root) if posix
+                        else str(path.relative_to(repo_root))
+                    )
+                except ValueError:
+                    continue
             parent = os.path.dirname(relative)
             if parent not in linked_parents:
                 linked_parents[parent] = (
@@ -3146,10 +3187,10 @@ def _reconcile_stale_files(
             if (
                 _regular_not_link(path)
                 and not _should_ignore(relative, ignore_patterns)
-                and parser.detect_language(path) is not None
+                and parser.detect_language(Path(path)) is not None
                 and (
                     (known_text is not None and stored_file in known_text)
-                    or not _is_binary(path)
+                    or not _is_binary(Path(path))
                 )
             ):
                 current_paths.add(stored_file)
