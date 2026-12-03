@@ -164,9 +164,9 @@ code-review-graph wiki --force                 # Rewrite every page, even unchan
 # A service is a source folder (up to --depth segments, src/lib/packages/... skipped).
 code-review-graph diagram services             # services and the calls/imports between them
 code-review-graph diagram users                # entry points per service and the services their flows reach
-code-review-graph diagram changes --base main --out DIR  # DIR/overview.mmd: one box per commit (its
-                                               # subject and type) or per call chain of uncommitted work;
-                                               # DIR/flow-N-*.mmd: that group's calls, framed by service
+code-review-graph diagram changes --base main --out DIR  # DIR/overview.mmd: one box per call chain,
+                                               # framed by service, named by its entry function;
+                                               # DIR/flow-N-*.mmd: that chain's calls, framed by service
                                                # and module, endpoints as stadiums, ifs as diamonds
 code-review-graph diagram changes --update --untracked   # update the graph first; include untracked files
 code-review-graph diagram changes --detail --out DIR     # also DIR/detail/: every changed symbol by service

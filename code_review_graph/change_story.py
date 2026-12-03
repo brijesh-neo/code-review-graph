@@ -2,10 +2,9 @@
 
 No model is called. The grouping and the words come from the people who wrote the code:
 
-* each changed function belongs to the commit that wrote most of its changed lines, and
-  the commit subject names the group ("perf: ..." is classed as performance work);
-  uncommitted work, and a commit too large to draw at once, is split along its call
-  chains, each named by the docstring of the function it starts from;
+* the change is split along its call chains, one flow each, named by the docstring of
+  the function the chain starts from and, when that function is an endpoint (a route,
+  an MCP tool, a CLI command), by the endpoint; the overview frames them by service;
 * boxes are explained by docstrings, files by their module docstring;
 * in Python, a call made under an ``if`` is drawn behind a decision diamond labelled
   with the docstring of the function the condition calls, calls in a loop are marked
@@ -43,26 +42,14 @@ from .mermaid import (
 
 _CODE = ("Function", "Class", "Test")
 _DOC_LEN = 70
-_UNCOMMITTED = "0" * 40
-_MAX_GROUP = 14  # boxes in one flow before a group is split along its call chains
 
-# Conventional-commit prefixes, and what a reader calls them.
-_TYPES = {
-    "feat": "Feature", "feature": "Feature", "fix": "Fix", "bugfix": "Fix",
-    "perf": "Performance", "refactor": "Refactor", "test": "Tests", "tests": "Tests",
-    "docs": "Docs", "doc": "Docs", "chore": "Maintenance", "build": "Maintenance",
-    "ci": "Maintenance", "style": "Maintenance", "revert": "Revert",
-}
-_TYPE_STYLE = {
-    "Feature": "fill:#ddf4ff,stroke:#0969da",
-    "Fix": "fill:#ffebe9,stroke:#cf222e",
-    "Performance": "fill:#fbefff,stroke:#8250df",
-    "Refactor": "fill:#fff8c5,stroke:#bf8700",
-    "Tests": "fill:#f6f8fa,stroke:#57606a",
-    "Docs": "fill:#f6f8fa,stroke:#57606a",
-    "Maintenance": "fill:#f6f8fa,stroke:#57606a",
-    "Revert": "fill:#ffebe9,stroke:#cf222e",
-    "Change": "fill:#fff8c5,stroke:#bf8700",
+# How each kind of group is coloured in the overview.
+_STYLE = {
+    "endpoint": "fill:#ddf4ff,stroke:#0969da",
+    "tests": "fill:#f6f8fa,stroke:#57606a",
+    "docs": "fill:#f6f8fa,stroke:#57606a",
+    "tooling": "fill:#f6f8fa,stroke:#57606a",
+    "change": "fill:#fff8c5,stroke:#bf8700",
 }
 
 
@@ -80,7 +67,6 @@ class _Unit:
     untested: bool = False
     risk: float = 0.0
     risk_why: str = ""
-    group: str = ""  # commit sha, or _UNCOMMITTED
     endpoint: str = ""  # "GET /users", "MCP tool", "CLI command", "entry point"
 
     @property
@@ -100,12 +86,24 @@ class _File:
 
 @dataclass
 class _Group:
-    key: str
-    kind: str
-    title: str
+    service: str
+    kind: str  # "POST /orders", "MCP tool", "Tests", or "" for internal code
+    title: str  # the function the flow starts from
+    doc: str = ""  # what that function does
     units: list[_Unit] = field(default_factory=list)
     extra_files: list[str] = field(default_factory=list)  # tests, docs, data
     stem: str = ""
+
+    @property
+    def style(self) -> str:
+        if self.kind in ("Tests", "Docs", "Tooling"):
+            return self.kind.lower()
+        return "endpoint" if self.kind else "change"
+
+    @property
+    def heading(self) -> str:
+        text = f"{self.title}: {self.doc}" if self.doc else self.title
+        return f"{self.kind} · {text}" if self.kind else text
 
 
 @dataclass
@@ -158,22 +156,14 @@ def _slug(text: str) -> str:
     return "-".join(words[:6]) or "change"
 
 
-def _classify_subject(subject: str) -> tuple[str, str]:
-    """("Performance", "fast build returns early") from "perf(build): fast build ..."."""
-    found = re.match(r"^\s*([A-Za-z]+)(\([^)]*\))?!?:\s*(.+)$", subject)
-    if found and found.group(1).lower() in _TYPES:
-        return _TYPES[found.group(1).lower()], found.group(3).strip()
-    return "", subject.strip()
-
-
 def _classify_files(paths: list[str], tests: set[str]) -> str:
     if paths and all(p in tests for p in paths):
         return "Tests"
     if paths and all(Path(p).suffix.lower() in (".md", ".rst", ".txt") for p in paths):
         return "Docs"
     if paths and all(re.match(r"(scripts|bench|benchmarks|tools|examples)/", p) for p in paths):
-        return "Maintenance"
-    return "Change"
+        return "Tooling"
+    return ""
 
 
 _HTTP = ("get", "post", "put", "patch", "delete", "head", "options", "websocket")
@@ -567,33 +557,6 @@ def _mark_tests_and_risk(store: GraphStore, files: dict[str, _File], top: int = 
 # Grouping
 
 
-def _blame(root: str, rel: str, commits: set[str]) -> dict[int, str]:
-    """Line -> the commit in the range that last wrote it (uncommitted lines included)."""
-    out = _git_bytes(root, "blame", "--porcelain", "--", rel)
-    if out is None:
-        return {}
-    lines: dict[int, str] = {}
-    for raw in out.decode("utf-8", errors="replace").splitlines():
-        found = re.match(r"^([0-9a-f]{40}) \d+ (\d+)", raw)
-        if found and (found.group(1) in commits or found.group(1) == _UNCOMMITTED):
-            lines[int(found.group(2))] = found.group(1)
-    return lines
-
-
-def _commits(root: str, base: str) -> list[tuple[str, str, list[str]]]:
-    """(sha, subject, files) for each commit after *base*, oldest first."""
-    out = _git_bytes(root, "log", "--reverse", "--no-merges", "--name-only",
-                     "--format=%x1e%H%x1f%s", f"{base}..HEAD", "--")
-    if out is None:
-        return []
-    commits = []
-    for chunk in out.decode("utf-8", errors="replace").split("\x1e")[1:]:
-        head, _, names = chunk.partition("\n")
-        sha, _, subject = head.partition("\x1f")
-        commits.append((sha, subject, [n for n in names.splitlines() if n.strip()]))
-    return commits
-
-
 def _components(units: list[_Unit], calls: list[_Call]) -> list[list[_Unit]]:
     """Call chains: units joined by calls, ignoring helpers many of them call."""
     ids = {id(u) for u in units}
@@ -633,83 +596,42 @@ def _entry(units: list[_Unit], calls: list[_Call]) -> _Unit:
     return max(roots, key=lambda u: (out[id(u)], u.status == "added", -u.line))
 
 
-def _split(group: _Group, calls: list[_Call], tests: set[str]) -> list[_Group]:
-    """A group as its call chains, named by each chain's entry docstring."""
-    chains = _components(group.units, calls)
-    parts: list[_Group] = []
-    loose: list[_Unit] = []
-    for chain in chains:
+def _group(
+    files: dict[str, _File], tests: set[str], calls: list[_Call],
+    services: dict[str, str],
+) -> list[_Group]:
+    """The change as its call chains, each named by the function it starts from.
+
+    A chain is drawn under the service of its entry; single edits no chain joins are
+    gathered per service.
+    """
+    units = [u for info in files.values() for u in info.units]
+    groups: list[_Group] = []
+    loose: dict[str, list[_Unit]] = defaultdict(list)
+    for chain in _components(units, calls):
         if len(chain) == 1:
-            loose.extend(chain)
+            loose[services.get(chain[0].file, "")].append(chain[0])
             continue
         entry = _entry(chain, calls)
-        what = entry.doc or f"{entry.name} and what it calls"
-        title = what if group.key == _UNCOMMITTED else f"{group.title}: {what}"
-        kind = group.kind if group.key != _UNCOMMITTED else _classify_files(
-            sorted({u.file for u in chain}), tests)
-        parts.append(_Group(group.key, kind, title, chain))
-    if loose:
-        title = "Smaller edits" if group.key == _UNCOMMITTED else f"{group.title}: smaller edits"
-        kind = group.kind if group.key != _UNCOMMITTED else _classify_files(
-            sorted({u.file for u in loose}), tests)
-        parts.append(_Group(group.key, kind, title, loose))
-    if parts:
-        parts[-1].extra_files = list(group.extra_files)
-    return parts or [group]
-
-
-def _group(
-    root: str, base: str, files: dict[str, _File], other: list[str], tests: set[str],
-    calls: list[_Call],
-) -> list[_Group]:
-    commits = _commits(root, base)
-    subjects = {sha: subject for sha, subject, _ in commits}
-    order = {sha: i for i, (sha, _, _) in enumerate(commits)}
-    order[_UNCOMMITTED] = len(commits)
-    touched_by: dict[str, list[str]] = defaultdict(list)
-    for sha, _, names in commits:
-        for name in names:
-            touched_by[name].append(sha)
-    for info in files.values():
-        lines = _blame(root, info.rel, set(subjects)) if not info.new or commits else {}
-        last = (touched_by.get(info.rel) or [_UNCOMMITTED])[-1]
-        for unit in info.units:
-            votes = Counter(lines.get(n) for n in range(unit.line, unit.end + 1))
-            votes.pop(None, None)
-            unit.group = votes.most_common(1)[0][0] if votes else last
-    groups: dict[str, _Group] = {}
-    for unit in (u for info in files.values() for u in info.units):
-        if unit.group not in groups:
-            kind, title = _classify_subject(subjects.get(unit.group, ""))
-            if unit.group == _UNCOMMITTED:
-                title = "Not committed yet"
-            groups[unit.group] = _Group(unit.group, kind, title)
-        groups[unit.group].units.append(unit)
-    for path in other:
-        shas = touched_by.get(path) or [_UNCOMMITTED]
-        key = next((s for s in reversed(shas) if s in groups), shas[-1])
-        if key not in groups:
-            kind, title = _classify_subject(subjects.get(key, ""))
-            groups[key] = _Group(key, kind, title if key != _UNCOMMITTED else "Not committed yet")
-        groups[key].extra_files.append(path)
-    out: list[_Group] = []
-    for key in sorted(groups, key=lambda k: order.get(k, len(order))):
-        group = groups[key]
-        if not group.kind:
-            group.kind = _classify_files(
-                sorted({u.file for u in group.units} | set(group.extra_files)), tests)
-        if key == _UNCOMMITTED or len(group.units) > _MAX_GROUP:
-            out.extend(_split(group, calls, tests))
+        kind = entry.endpoint or _classify_files(sorted({u.file for u in chain}), tests)
+        groups.append(_Group(services.get(entry.file, ""), kind, entry.name, entry.doc, chain))
+    for svc, members in loose.items():
+        if len(members) == 1:
+            title, doc = members[0].name, members[0].doc
         else:
-            out.append(group)
+            title, doc = f"other edits in {svc or 'the root'}", "changes no call joins"
+        kind = members[0].endpoint if len(members) == 1 else ""
+        kind = kind or _classify_files(sorted({u.file for u in members}), tests)
+        groups.append(_Group(svc, kind, title, doc, members))
+    groups.sort(key=lambda g: (g.service, -len(g.units), g.title))
     used: set[str] = set()
-    for i, group in enumerate(out, 1):
+    for i, group in enumerate(groups, 1):
         stem = f"flow-{i}-{_slug(group.title)}"
         while stem in used:
             stem += "-"
         used.add(stem)
         group.stem = stem
-    return out
+    return groups
 
 
 # ---------------------------------------------------------------------------
@@ -753,10 +675,45 @@ def _counts(units: list[_Unit]) -> str:
 
 def _overview(
     head: list[str], title: str, groups: list[_Group], calls: list[_Call],
+    service_purpose: dict[str, str], other: list[str], tests: set[str],
 ) -> str:
     gid = _Ids("g")
     lines = _front(title) + head + ["flowchart TB"]
     group_of = {id(u): g.stem for g in groups for u in g.units}
+    by_service: dict[str, list[_Group]] = defaultdict(list)
+    for g in groups:
+        by_service[g.service].append(g)
+    framed = len(by_service) > 1
+    sid = _Ids("s")
+    for svc, members in by_service.items():
+        if framed:
+            purpose = service_purpose.get(svc, "")
+            label = f"<b>{_label(svc or '(root)')}</b>" + (
+                f" · {_label(purpose)}" if purpose else "")
+            lines.append(f'  subgraph {sid(svc)}["{label}"]')
+            lines.append("    direction TB")
+        _overview_boxes(lines, members, calls, gid, "    " if framed else "  ")
+        if framed:
+            lines.append("  end")
+    _overview_links(lines, groups, calls, gid, group_of)
+    if other:
+        n_tests = sum(1 for p in other if p in tests)
+        bits = [_count(n_tests, "test file")] if n_tests else []
+        if len(other) - n_tests:
+            bits.append(_count(len(other) - n_tests, "file") + " without code")
+        names = ", ".join(Path(p).name for p in other[:4]) + (
+            f" +{len(other) - 4}" if len(other) > 4 else "")
+        lines.append(f'  extra["also changed: {_label(", ".join(bits))}<br/>'
+                     f'<small>{_label(names)}</small>"]:::muted')
+        lines.append("  classDef muted fill:#f6f8fa,stroke:#d0d7de,color:#57606a")
+    for style in sorted({g.style for g in groups}):
+        lines.append(f"  classDef {style} {_STYLE[style]}")
+    return "\n".join(lines) + "\n"
+
+
+def _overview_boxes(
+    lines: list[str], groups: list[_Group], calls: list[_Call], gid: _Ids, indent: str,
+) -> None:
     for g in groups:
         units = g.units
         entries = []
@@ -765,13 +722,16 @@ def _overview(
             hit = {id(c.dst) for c in calls if id(c.src) in ids and id(c.dst) in ids}
             entries = [u.name for u in units if id(u) not in hit and u.status != "removed"][:3]
         files = sorted({u.file for u in units})
-        parts = [f"<b>{_label(g.kind)}</b>: {_label(g.title)}"]
+        parts = [(f"<b>{_label(g.kind)}</b> " if g.kind else "") + f"<b>{_label(g.title)}</b>"]
+        if g.doc:
+            parts.append(f"<small>{_label(g.doc)}</small>")
         if units:
             where = ", ".join(Path(f).name for f in files[:3])
             more = f" +{len(files) - 3}" if len(files) > 3 else ""
             parts.append(f"{_counts(units)} in {_label(where + more)}")
+        entries = [e for e in entries if e != g.title]
         if entries:
-            parts.append(f"starts at {_label(', '.join(entries))}")
+            parts.append(f"also starts at {_label(', '.join(entries))}")
         extra_tests = sum(1 for p in g.extra_files if "test" in p.lower())
         extra_other = len(g.extra_files) - extra_tests
         if extra_tests or extra_other:
@@ -787,8 +747,15 @@ def _overview(
         gaps = sum(u.untested for u in units)
         if gaps:
             parts.append(f"{_count(gaps, 'function')} without tests")
-        lines.append(f'  {gid(g.stem)}["{"<br/>".join(parts)}"]:::{g.kind.lower()}')
-        lines.append(f'  click {gid(g.stem)} href "{g.stem}.mmd"')
+        lines.append(f'{indent}{gid(g.stem)}["{"<br/>".join(parts)}"]:::{g.style}')
+        if g.units:
+            lines.append(f'{indent}click {gid(g.stem)} href "{g.stem}.mmd"')
+
+
+def _overview_links(
+    lines: list[str], groups: list[_Group], calls: list[_Call], gid: _Ids,
+    group_of: dict[int, str],
+) -> None:
     links: dict[tuple[str, str], list[str]] = defaultdict(list)
     for c in calls:
         a, b = group_of.get(id(c.src)), group_of.get(id(c.dst))
@@ -797,9 +764,6 @@ def _overview(
     for (a, b), called in sorted(links.items()):
         label = ", ".join(called[:2]) + (f" +{len(called) - 2}" if len(called) > 2 else "")
         lines.append(f'  {gid(a)} -->|"calls {_label(label)}"| {gid(b)}')
-    for kind in sorted({g.kind for g in groups}):
-        lines.append(f"  classDef {kind.lower()} {_TYPE_STYLE.get(kind, _TYPE_STYLE['Change'])}")
-    return "\n".join(lines) + "\n"
 
 
 def _flow(
@@ -812,7 +776,7 @@ def _flow(
     nid = _Ids("u")
     did = _Ids("d")
     fid = _Ids("f")
-    lines = _front(f"{group.kind}: {group.title}") + head + ["flowchart TD"]
+    lines = _front(group.heading) + head + ["flowchart TD"]
     marked_risk: list[str] = []
     marked_gap: list[str] = []
     entry_boxes: list[str] = []
@@ -1001,18 +965,18 @@ def change_story(
     calls = _calls(files, by_qn, names, raw_calls, store)
     if store is not None:
         _mark_tests_and_risk(store, files)
-    groups = _group(root, base, files, other, tests, calls)
-    stems = {id(u): g.stem for g in groups for u in g.units}
-    n_commits = len({g.key for g in groups} - {_UNCOMMITTED})
-    title = (f"Changes against {shown_base}: {_count(n_commits, 'commit')}, "
-             f"{_count(len(files), 'code file')}, {_count(len(groups), 'group')}")
     services = {rel: code_svcs.of(str(repo_root / rel)) or "" for rel in files}
     service_purpose = {}
     for svc in set(services.values()):
         init = repo_root / svc / "__init__.py"
         if svc and init.is_file():
             service_purpose[svc] = _purpose(init.name, init.read_bytes())
-    out = {"overview": _overview(head, title, groups, calls)}
+    groups = _group(files, tests, calls, services)
+    stems = {id(u): g.stem for g in groups for u in g.units}
+    n_services = len({g.service for g in groups if g.units})
+    title = (f"Changes against {shown_base}: {_count(len(files), 'code file')} in "
+             f"{_count(n_services, 'service')}, {_count(len(groups), 'flow')}")
+    out = {"overview": _overview(head, title, groups, calls, service_purpose, other, tests)}
     for g in groups:
         if g.units:
             out[g.stem] = _flow(head, g, calls, files, docs, stems, services, service_purpose)

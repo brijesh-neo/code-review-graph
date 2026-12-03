@@ -231,6 +231,7 @@ def test_change_story_frames_boxes_by_service_and_marks_endpoints(built):
     repo, store = built
     (repo / "src" / "payments" / "api.py").write_text(
         PAYMENTS.replace("return amount > 0", "return amount >= 0")
+        .replace("return validate(amount)", "return validate(amount) and amount")
     )
     (repo / "src" / "orders" / "service.py").write_text(
         ORDERS.replace("def place_order(amount):\n    return charge(amount)",
@@ -268,22 +269,24 @@ def test_change_story_puts_decisions_on_diamonds(built):
     assert f'  {diamond} -->|"no"| {_node_id(flow, "+ reject")}' in flow.splitlines()
 
 
-def test_change_story_groups_commits_by_their_subject(built):
+def test_change_story_makes_one_flow_per_call_chain_framed_by_service(built):
     from code_review_graph.change_story import change_story
 
     repo, store = built
-    base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
-                          text=True, check=True).stdout.strip()
-    api = repo / "src" / "payments" / "api.py"
-    api.write_text(PAYMENTS.replace("return amount > 0", "return amount >= 0"))
-    _git(repo, "commit", "-qam", "perf: validate without a branch")
-    api.write_text(api.read_text().replace("return -amount", "return 0 - amount"))
-    story = change_story(store, repo, ["src/payments/api.py"], base)
+    (repo / "src" / "payments" / "api.py").write_text(
+        PAYMENTS.replace("    return validate(amount)",
+                         '    """Take a payment."""\n    return validate(amount)')
+        .replace("return amount > 0", "return amount >= 0")
+        .replace("return -amount", "return 0 - amount")
+    )
+    (repo / "src" / "orders" / "service.py").write_text(ORDERS.replace("place_order(3)",
+                                                                       "place_order(4)"))
+    story = change_story(store, repo, ["src/payments/api.py", "src/orders/service.py"], "HEAD")
     overview = story["overview"]
-    assert "<b>Performance</b>: validate without a branch" in overview
-    assert "classDef performance" in overview
-    assert "flow-1-validate-without-a-branch" in story
-    assert any("not committed" in stem or "smaller" in stem for stem in story)
+    assert '["<b>payments</b>' in overview and '["<b>orders</b>' in overview
+    assert "<b>charge</b><br/><small>Take a payment</small>" in overview  # chain charge→validate
+    assert "flow-1-main" in story or any(stem.endswith("-charge") for stem in story)
+    assert any(stem.endswith("-refund") for stem in story)  # a lone edit is its own flow
 
 
 def test_cli_changes_writes_overview_and_flows_and_detail_on_request(built, tmp_path):
