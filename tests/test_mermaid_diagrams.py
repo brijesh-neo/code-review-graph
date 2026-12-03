@@ -190,7 +190,11 @@ def test_cli_writes_every_kind_as_mmd(built, tmp_path):
         assert path.read_text().startswith(("flowchart", "%%"))
 
 
-def test_change_story_is_an_overview_by_file_and_a_flow_through_the_change(built):
+def _story_flows(story: dict) -> str:
+    return "\n".join(text for stem, text in story.items() if stem.startswith("flow-"))
+
+
+def test_change_story_draws_each_change_once_explained_by_its_docstring(built):
     from code_review_graph.change_story import change_story
 
     repo, store = built
@@ -204,25 +208,85 @@ def test_change_story_is_an_overview_by_file_and_a_flow_through_the_change(built
         "\n\nclass Ledger:\n    def add(self, x):\n        return x\n\n"
         "    def total(self):\n        return 0\n"
     )
-    (repo / "README.md").write_text("notes\n")
+    (repo / "README.md").write_text("notes\n")  # untracked: left out by default
     story = change_story(store, repo, ["src/payments/api.py", "README.md"], "HEAD")
-    assert sorted(story) == ["flow", "overview"]
+    assert "overview" in story and any(stem.startswith("flow-1-") for stem in story)
     overview = story["overview"]
-    assert "<b>api.py</b><br/><small>Payments API</small><br/>+2 new · ~1 changed · -1 removed" \
-        in overview
-    assert 'other["also: README.md"]:::muted' in overview
-    flow = story["flow"]
+    assert "1 untracked file left out" in overview
+    assert "README.md" not in overview
+    flow = _story_flows(story)
     assert "Take the money from the card" in flow  # boxes explained by their docstrings
     assert '["+ helper' not in flow  # a nested function is folded into its parent
-    assert '["+ Ledger' in flow or "new: Ledger" in flow  # a new class is one box
-    assert "Ledger.add" not in flow
-    capture = _node_id(flow, "+ capture")
-    charge = _node_id(flow, "~ charge")
-    assert f"  {charge} --> {capture}" in flow.splitlines()
-    assert "removed: refund" in flow
+    assert '["+ Ledger' in flow and "Ledger.add" not in flow  # a new class is one box
+    assert f"  {_node_id(flow, '~ charge')} --> {_node_id(flow, '+ capture')}" in flow.splitlines()
+    assert '["- refund' in flow
+    with_readme = change_story(store, repo, ["src/payments/api.py", "README.md"], "HEAD",
+                               include_untracked=True)
+    assert "README.md" in "".join(with_readme.values())
 
 
-def test_cli_changes_writes_overview_and_flow_and_detail_on_request(built, tmp_path):
+def test_change_story_frames_boxes_by_service_and_marks_endpoints(built):
+    from code_review_graph.change_story import change_story
+
+    repo, store = built
+    (repo / "src" / "payments" / "api.py").write_text(
+        PAYMENTS.replace("return amount > 0", "return amount >= 0")
+    )
+    (repo / "src" / "orders" / "service.py").write_text(
+        ORDERS.replace("def place_order(amount):\n    return charge(amount)",
+                       "@app.post('/orders')\ndef place_order(amount):\n"
+                       "    return charge(amount) or charge(1)")
+    )
+    story = change_story(store, repo, ["src/payments/api.py", "src/orders/service.py"], "HEAD")
+    flow = _story_flows(story)
+    assert '["<b>payments</b>' in flow and '["<b>orders</b>' in flow  # one frame per service
+    assert '(["<b>POST /orders</b><br/>~ place_order' in flow  # an endpoint is a stadium
+    assert "class " in flow and " endpoint" in flow
+
+
+def test_change_story_puts_decisions_on_diamonds(built):
+    from code_review_graph.change_story import change_story
+
+    repo, store = built
+    (repo / "src" / "payments" / "api.py").write_text(
+        "def charge(amount):\n"
+        "    if not validate(amount):\n"
+        "        return reject(amount)\n"
+        "    return amount\n\n\n"
+        "def validate(amount):\n"
+        '    """Check the amount is positive."""\n'
+        "    return amount > 0\n\n\n"
+        "def reject(amount):\n"
+        "    return None\n\n\n"
+        "def refund(amount):\n"
+        "    return -amount\n"
+    )
+    flow = _story_flows(change_story(store, repo, ["src/payments/api.py"], "HEAD"))
+    assert '{"Check the amount is positive?"}' in flow
+    diamond = next(line.split("{", 1)[0].strip() for line in flow.splitlines()
+                   if "Check the amount is positive?" in line)
+    assert f'  {diamond} -->|"no"| {_node_id(flow, "+ reject")}' in flow.splitlines()
+
+
+def test_change_story_groups_commits_by_their_subject(built):
+    from code_review_graph.change_story import change_story
+
+    repo, store = built
+    base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                          text=True, check=True).stdout.strip()
+    api = repo / "src" / "payments" / "api.py"
+    api.write_text(PAYMENTS.replace("return amount > 0", "return amount >= 0"))
+    _git(repo, "commit", "-qam", "perf: validate without a branch")
+    api.write_text(api.read_text().replace("return -amount", "return 0 - amount"))
+    story = change_story(store, repo, ["src/payments/api.py"], base)
+    overview = story["overview"]
+    assert "<b>Performance</b>: validate without a branch" in overview
+    assert "classDef performance" in overview
+    assert "flow-1-validate-without-a-branch" in story
+    assert any("not committed" in stem or "smaller" in stem for stem in story)
+
+
+def test_cli_changes_writes_overview_and_flows_and_detail_on_request(built, tmp_path):
     repo, _ = built
     api = repo / "src" / "payments" / "api.py"
     api.write_text(PAYMENTS.replace("return amount > 0", "return amount >= 0"))
@@ -233,5 +297,5 @@ def test_cli_changes_writes_overview_and_flow_and_detail_on_request(built, tmp_p
         capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr
-    assert (out / "overview.mmd").exists() and (out / "flow.mmd").exists()
+    assert (out / "overview.mmd").exists() and list(out.glob("flow-1-*.mmd"))
     assert (out / "detail" / "service-payments.mmd").exists()

@@ -1218,7 +1218,8 @@ def _run_diagram(args, repo_root: Path, store) -> None:
 
         out = change_story(
             store, repo_root, changed, base, depth=args.depth,
-            include_tests=args.include_tests,
+            include_tests=args.include_tests, include_untracked=args.untracked,
+            base_name=args.base or DEFAULT_REVIEW_BASE,
         )
         if args.detail:
             detail = mermaid.changes_diagrams(
@@ -1228,6 +1229,13 @@ def _run_diagram(args, repo_root: Path, store) -> None:
             out.update({f"detail/{stem}": text for stem, text in detail.items()
                         if stem != "overview"})
         return out
+
+    if args.update and args.kind in ("changes", "all"):
+        from .tools.build import build_or_update_graph
+
+        result = build_or_update_graph(full_rebuild=False, repo_root=str(repo_root))
+        if isinstance(result, dict) and result.get("status") == "error":
+            print(f"Note: graph update failed: {result.get('error')}", file=sys.stderr)
 
     def write_all(out_dir: Path, diagrams: dict[str, str]) -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -2519,6 +2527,14 @@ def build_parser() -> argparse.ArgumentParser:
     diagram_cmd.add_argument(
         "--detail", action="store_true",
         help="changes: also write detail/ (every changed symbol by service, stored flows)",
+    )
+    diagram_cmd.add_argument(
+        "--untracked", action="store_true",
+        help="changes: include files Git does not track yet",
+    )
+    diagram_cmd.add_argument(
+        "--update", action="store_true",
+        help="changes: update the graph first, so every call is drawn from it",
     )
     diagram_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
 
