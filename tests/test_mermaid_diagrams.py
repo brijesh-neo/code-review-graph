@@ -1,0 +1,149 @@
+"""The diagram command draws Mermaid (.mmd) diagrams from the stored graph, with no AI.
+
+Pins what each diagram kind shows: services as folders, entry points per service,
+added / changed / removed functions per service against a Git base, and one flow.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from code_review_graph import mermaid
+from code_review_graph.flows import store_flows, trace_flows
+from code_review_graph.graph import GraphStore
+from code_review_graph.incremental import full_build
+
+PAYMENTS = '''\
+def charge(amount):
+    return validate(amount)
+
+
+def validate(amount):
+    return amount > 0
+
+
+def refund(amount):
+    return -amount
+'''
+
+ORDERS = '''\
+from src.payments.api import charge
+
+
+def place_order(amount):
+    return charge(amount)
+
+
+def main():
+    place_order(3)
+'''
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.email=t@test", "-c", "user.name=t", *args],
+        cwd=repo, check=True, capture_output=True,
+    )
+
+
+@pytest.fixture()
+def built(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "src" / "payments").mkdir(parents=True)
+    (repo / "src" / "orders").mkdir(parents=True)
+    (repo / "src" / "payments" / "api.py").write_text(PAYMENTS)
+    (repo / "src" / "orders" / "service.py").write_text(ORDERS)
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "init")
+    (repo / ".code-review-graph").mkdir()
+    store = GraphStore(repo / ".code-review-graph" / "graph.db")
+    assert not full_build(repo, store)["errors"]
+    store_flows(store, trace_flows(store))
+    yield repo, store
+    store.close()
+
+
+def _mermaid_lines(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line and not line.startswith("%%")]
+
+
+@pytest.mark.parametrize("rel, depth, expected", [
+    ("src/services/payments/api.ts", 2, "payments"),
+    ("code_review_graph/tools/build.py", 2, "code_review_graph/tools"),
+    ("code_review_graph/tools/build.py", 1, "code_review_graph"),
+    ("main.py", 2, "(root)"),
+])
+def test_service_is_the_folder_without_container_dirs(rel, depth, expected):
+    assert mermaid.service_of(rel, depth) == expected
+
+
+def test_labels_cannot_break_out_of_mermaid_quotes():
+    label = mermaid._label('a"b<c>|d`e&f')
+    for ch in '"<>|`':
+        assert ch not in label
+
+
+def test_services_diagram_links_orders_to_payments(built):
+    repo, store = built
+    text = mermaid.services_diagram(store, repo)
+    assert text.startswith("flowchart LR")
+    assert '"payments<br/>3 functions and classes"' in text
+    assert any("-->" in line and "call" in line for line in text.splitlines())
+
+
+def test_users_diagram_counts_entry_points_with_singular_plural(built):
+    repo, store = built
+    text = mermaid.users_diagram(store, repo)
+    assert 'subgraph users["Entry points"]' in text
+    assert "orders<br/>" in text
+    assert "1 entry points" not in text and "1 flows" not in text
+
+
+def test_changes_diagram_counts_new_changed_and_removed(built):
+    repo, store = built
+    api = repo / "src" / "payments" / "api.py"
+    api.write_text(PAYMENTS.replace("return amount > 0", "return amount >= 0")
+                   .replace("def refund(amount):\n    return -amount\n", "")
+                   + "\n\ndef capture(amount):\n    return amount\n")
+    summary = mermaid.summarize_changes(repo, ["src/payments/api.py"], "HEAD")
+    assert summary == {"payments": {
+        "added": ["capture"], "changed": ["validate"], "removed": ["refund"],
+    }}
+    text = mermaid.changes_diagram(store, repo, ["src/payments/api.py"], "HEAD")
+    assert '"payments: +1 new, ~1 changed, -1 removed"' in text
+    assert '["+ capture"]:::added' in text
+    assert '["- refund"]:::removed' in text
+    callers = [line for line in text.splitlines() if line.strip().endswith('["orders"]')]
+    assert len(callers) <= 1  # a caller service is declared once
+
+
+def test_changes_diagram_rejects_unsafe_base(built):
+    repo, store = built
+    with pytest.raises(ValueError):
+        mermaid.summarize_changes(repo, ["src/payments/api.py"], "--output=/tmp/x")
+
+
+def test_flow_diagram_draws_the_calls_along_a_flow(built):
+    repo, store = built
+    text = mermaid.flow_diagram(store, repo, flow="main")
+    assert text.splitlines()[1] == "flowchart TD"
+    assert 'subgraph g1["orders"]' in text and '["payments"]' in text
+    assert sum("-->" in line for line in _mermaid_lines(text)) >= 2
+
+
+def test_cli_writes_every_kind_as_mmd(built, tmp_path):
+    repo, _ = built
+    out = tmp_path / "diagrams"
+    result = subprocess.run(
+        [sys.executable, "-m", "code_review_graph", "diagram", "all",
+         "--out", str(out), "--repo", str(repo), "--base", "HEAD"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    for kind in mermaid.KINDS:
+        assert (out / f"{kind}.mmd").read_text().startswith(("flowchart", "%%"))

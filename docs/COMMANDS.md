@@ -160,6 +160,14 @@ code-review-graph docs <section>               # One section of the LLM referenc
 code-review-graph wiki                         # Markdown wiki in .code-review-graph/wiki/ (needs an existing graph)
 code-review-graph wiki --force                 # Rewrite every page, even unchanged ones
 
+# Mermaid diagrams (.mmd), drawn from the stored graph and Git with no AI involved.
+# A service is a source folder (up to --depth segments, src/lib/packages/... skipped).
+code-review-graph diagram services             # services and the calls/imports between them
+code-review-graph diagram users                # entry points per service and the services their flows reach
+code-review-graph diagram changes --base main  # per service: functions/classes added, changed, removed
+code-review-graph diagram flow --flow NAME     # one execution flow (default: the most critical)
+code-review-graph diagram all --out DIR        # every kind as DIR/<kind>.mmd
+
 # Multi-repo
 code-review-graph register <path> [--alias name]  # Register a repository
 code-review-graph unregister <path_or_alias>       # Remove from registry
