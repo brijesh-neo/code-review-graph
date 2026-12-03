@@ -188,3 +188,50 @@ def test_cli_writes_every_kind_as_mmd(built, tmp_path):
     for kind in mermaid.KINDS:
         path = out / "changes" / "overview.mmd" if kind == "changes" else out / f"{kind}.mmd"
         assert path.read_text().startswith(("flowchart", "%%"))
+
+
+def test_change_story_is_an_overview_by_file_and_a_flow_through_the_change(built):
+    from code_review_graph.change_story import change_story
+
+    repo, store = built
+    api = repo / "src" / "payments" / "api.py"
+    api.write_text(
+        '"""Payments API. Charges and refunds."""\n\n'
+        + PAYMENTS.replace("    return validate(amount)", "    return validate(capture(amount))")
+        .replace("def refund(amount):\n    return -amount\n", "")
+        + '\n\ndef capture(amount):\n    """Take the money from the card."""\n\n'
+        "    def helper(x):\n        return x\n\n    return helper(amount)\n"
+        "\n\nclass Ledger:\n    def add(self, x):\n        return x\n\n"
+        "    def total(self):\n        return 0\n"
+    )
+    (repo / "README.md").write_text("notes\n")
+    story = change_story(store, repo, ["src/payments/api.py", "README.md"], "HEAD")
+    assert sorted(story) == ["flow", "overview"]
+    overview = story["overview"]
+    assert "<b>api.py</b><br/><small>Payments API</small><br/>+2 new · ~1 changed · -1 removed" \
+        in overview
+    assert 'other["also: README.md"]:::muted' in overview
+    flow = story["flow"]
+    assert "Take the money from the card" in flow  # boxes explained by their docstrings
+    assert '["+ helper' not in flow  # a nested function is folded into its parent
+    assert '["+ Ledger' in flow or "new: Ledger" in flow  # a new class is one box
+    assert "Ledger.add" not in flow
+    capture = _node_id(flow, "+ capture")
+    charge = _node_id(flow, "~ charge")
+    assert f"  {charge} --> {capture}" in flow.splitlines()
+    assert "removed: refund" in flow
+
+
+def test_cli_changes_writes_overview_and_flow_and_detail_on_request(built, tmp_path):
+    repo, _ = built
+    api = repo / "src" / "payments" / "api.py"
+    api.write_text(PAYMENTS.replace("return amount > 0", "return amount >= 0"))
+    out = tmp_path / "changes"
+    result = subprocess.run(
+        [sys.executable, "-m", "code_review_graph", "diagram", "changes", "--detail",
+         "--out", str(out), "--repo", str(repo), "--base", "HEAD"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (out / "overview.mmd").exists() and (out / "flow.mmd").exists()
+    assert (out / "detail" / "service-payments.mmd").exists()

@@ -1214,15 +1214,26 @@ def _run_diagram(args, repo_root: Path, store) -> None:
         )
         for note in notes:
             print(f"Note: {note}", file=sys.stderr)
-        return mermaid.changes_diagrams(
+        from .change_story import change_story
+
+        out = change_story(
             store, repo_root, changed, base, depth=args.depth,
             include_tests=args.include_tests,
         )
+        if args.detail:
+            detail = mermaid.changes_diagrams(
+                store, repo_root, changed, base, depth=args.depth,
+                include_tests=args.include_tests,
+            )
+            out.update({f"detail/{stem}": text for stem, text in detail.items()
+                        if stem != "overview"})
+        return out
 
     def write_all(out_dir: Path, diagrams: dict[str, str]) -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
         for stem, text in diagrams.items():
             path = out_dir / f"{stem}.mmd"
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
             print(f"Wrote {path}")
 
@@ -2504,6 +2515,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     diagram_cmd.add_argument(
         "--include-tests", action="store_true", help="Count test files as services too",
+    )
+    diagram_cmd.add_argument(
+        "--detail", action="store_true",
+        help="changes: also write detail/ (every changed symbol by service, stored flows)",
     )
     diagram_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
 
