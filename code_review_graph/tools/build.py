@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -572,6 +573,7 @@ def build_or_update_graph(
     recover_corrupt: bool = False,
     enrich: bool | None = None,
     follow_symlinks: bool | None = None,
+    on_stored: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Build or incrementally update the code knowledge graph.
 
@@ -622,6 +624,10 @@ def build_or_update_graph(
             point inside the repository (never outside it). When None
             (default), falls back to the CRG_FOLLOW_SYMLINKS environment
             variable. Default: disabled.
+        on_stored: Called once with a copy of the summary when a full build
+            has stored every file and post-processing is about to start. The
+            CLI's background build reports to the terminal from here, while
+            this call goes on to post-process under the same lock.
 
     Returns:
         Summary with files_parsed/updated, node/edge counts, and errors. A run
@@ -857,6 +863,8 @@ def build_or_update_graph(
         # the two is on the right side of the line; this covers the
         # incremental path and is a no-op when the state is already advanced.
         advance_to_postprocess_pending(store)
+        if full_rebuild and on_stored is not None:
+            on_stored(dict(build_result))
 
         # Pass changed_files + pre-replacement flow/community capture for
         # incremental postprocess (#569). A pending marker means derived tables
