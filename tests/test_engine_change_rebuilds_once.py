@@ -35,7 +35,7 @@ def test_an_engine_change_rebuilds_once(tmp_path: Path, monkeypatch: pytest.Monk
     repo = _repo(tmp_path)
     store = GraphStore(tmp_path / "graph.db")
     try:
-        monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+        monkeypatch.setenv("CRG_FAST_ENGINE", "0")
         full_build(repo, store)
         assert store.get_metadata("extraction_engine") == "legacy"
         assert not incremental_update(repo, store, changed_files=["a.py"]).get(
@@ -60,7 +60,7 @@ def test_a_graph_without_the_key_counts_as_legacy(
     repo = _repo(tmp_path)
     store = GraphStore(tmp_path / "graph.db")
     try:
-        monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+        monkeypatch.setenv("CRG_FAST_ENGINE", "0")
         full_build(repo, store)
         store.set_metadata("extraction_engine", "")
         assert not incremental_update(repo, store, changed_files=["a.py"]).get(

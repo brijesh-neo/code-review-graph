@@ -164,7 +164,7 @@ def main() -> None:
     for i, commit in enumerate(commits, 1):
         _git("checkout", "-q", "--detach", "--force", commit, cwd=REPO)
         command = ["build"] if i == 1 else ["update"]
-        env = {"base": {}, "new": {"CRG_FAST_ENGINE": "1"} if a.new_fast else {}}
+        env = {"base": {}, "new": {"CRG_FAST_ENGINE": "1" if a.new_fast else "0"}}
         times = {k: run(command, data[k], code[k], env[k]) for k in ("base", "new")}
         base_dumps = dump(data["base"], "base")
         new_dumps = dump(data["new"], "new")

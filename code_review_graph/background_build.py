@@ -1,8 +1,8 @@
-"""``build`` that returns once every file is stored, under the fast engine.
+"""``build`` that returns once every file is stored.
 
 On a large repository post-processing (resolvers, flows, communities, search
 index) takes as long as parsing and storing. A ``build`` typed in a terminal
-under ``CRG_FAST_ENGINE`` therefore runs in a detached child: the terminal
+with the fast engine on (the default) therefore runs in a detached child: the terminal
 gets the build's counts as soon as the files are stored, and the child goes
 on to post-process under the same write lock, in the same process, so nothing
 it holds in memory (the deferred indexes, the first-build journal) has to be

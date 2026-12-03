@@ -4,6 +4,14 @@
 
 ### Added
 
+- The fast engine is on by default; `CRG_FAST_ENGINE=0` turns it off. Its
+  Python-side speed-ups run on every install; its native parts use the
+  `crg_fast` module when it is installed and fall back to Python otherwise,
+  with the same graph either way. A graph built by the other engine is
+  rebuilt once on the next update.
+- `build` typed in a terminal returns once every file is stored and
+  post-processes in a background process (log: `background-build.log` in the
+  data directory). Scripts, hooks and `--foreground` still wait.
 - Graph answers come as TOON instead of JSON, from the CLI and from every
   MCP tool. TOON keeps JSON's data but writes a list of records as a table:
   the field names once, then one comma-separated row per record. A nested

@@ -77,7 +77,7 @@ def _graph(
     shutil.copytree(flow_repo, repo)
     data = tmp_path / f"{label}-data"
     monkeypatch.setenv("CRG_DATA_DIR", str(data))
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     if mode != "rebuild":
         assert build_or_update_graph(full_rebuild=True, repo_root=str(repo))["status"] == "ok"
     edit(repo)
@@ -85,7 +85,7 @@ def _graph(
         monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     result = build_or_update_graph(full_rebuild=mode == "rebuild", repo_root=str(repo))
     assert result["status"] == "ok", result
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     return data / "graph.db"
 
 

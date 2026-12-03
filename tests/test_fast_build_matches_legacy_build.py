@@ -163,7 +163,7 @@ def _build(repo: Path, monkeypatch: pytest.MonkeyPatch, fast: bool) -> list[str]
     if fast:
         monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     else:
-        monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+        monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     result = build_or_update_graph(full_rebuild=True, repo_root=str(repo))
     assert result["status"] == "ok", result
     return _dump(repo / ".code-review-graph" / "graph.db")
@@ -270,7 +270,7 @@ def _rebuild_over(
     if fast:
         monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     else:
-        monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+        monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     result = build_or_update_graph(full_rebuild=True, repo_root=str(repo))
     # "partial": the file made to fail to parse is reported.
     assert result["status"] in {"ok", "partial"}, result

@@ -63,7 +63,7 @@ def test_an_update_with_the_same_communities_keeps_every_id(
     if flag:
         monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     else:
-        monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+        monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     assert build_or_update_graph(full_rebuild=True, repo_root=str(repo))["status"] == "ok"
     before = _snapshot(data / "graph.db")
     assert before[0], "the fixture must form at least one community"

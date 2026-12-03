@@ -164,14 +164,14 @@ def _updated_graph(
     shutil.copytree(base_repo, repo)
     data = tmp_path / f"{label}-data"
     monkeypatch.setenv("CRG_DATA_DIR", str(data))
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     assert build_or_update_graph(full_rebuild=True, repo_root=str(repo))["status"] == "ok"
     edit(repo)
     if flag:
         monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     result = build_or_update_graph(repo_root=str(repo))
     assert result["status"] == "ok", result
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     return data / "graph.db"
 
 
@@ -239,7 +239,7 @@ def test_flag_on_update_leaves_no_transaction_open(
 ) -> None:
     from code_review_graph.postprocessing import run_post_processing
 
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     db = tmp_path / "graph.db"
     store = GraphStore(db)
     try:
@@ -278,7 +278,7 @@ def _twice_updated_graph(
     shutil.copytree(base_repo, repo)
     data = tmp_path / f"{label}-data"
     monkeypatch.setenv("CRG_DATA_DIR", str(data))
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     assert build_or_update_graph(full_rebuild=True, repo_root=str(repo))["status"] == "ok"
     if flag:
         monkeypatch.setenv("CRG_FAST_ENGINE", "1")
@@ -288,7 +288,7 @@ def _twice_updated_graph(
         (LIB + "\n\ndef later():\n    return 3\n").replace("helper", "helper_two")
     )
     assert build_or_update_graph(repo_root=str(repo))["status"] == "ok"
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     return data / "graph.db"
 
 
@@ -341,7 +341,7 @@ def test_a_full_build_drops_copies_no_file_holds(
 ) -> None:
     data = tmp_path / "data"
     monkeypatch.setenv("CRG_DATA_DIR", str(data))
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     assert build_or_update_graph(full_rebuild=True, repo_root=str(base_repo))["status"] == "ok"
     copies = data / "source-copies"
     copies.mkdir()
@@ -442,7 +442,7 @@ def _second_save_selection(
     shutil.copytree(base_repo, repo)
     data = tmp_path / "on-data"
     monkeypatch.setenv("CRG_DATA_DIR", str(data))
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     assert build_or_update_graph(full_rebuild=True, repo_root=str(repo))["status"] == "ok"
     monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     _add_symbol(repo)
@@ -452,7 +452,7 @@ def _second_save_selection(
         (LIB + "\n\ndef later():\n    return 3\n").replace("helper", "helper_two")
     )
     assert build_or_update_graph(repo_root=str(repo))["status"] == "ok"
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     return selections[-1], data / "graph.db"
 
 
@@ -521,12 +521,12 @@ def _first_update_after_a_build(
     if fast_build:
         monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     else:
-        monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+        monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     assert build_or_update_graph(full_rebuild=True, repo_root=str(repo))["status"] == "ok"
     _rename_symbol(repo)
     monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     assert build_or_update_graph(repo_root=str(repo))["status"] == "ok"
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     return data / "graph.db", reads, selections
 
 

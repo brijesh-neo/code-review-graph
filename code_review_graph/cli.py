@@ -2101,9 +2101,9 @@ def build_parser() -> argparse.ArgumentParser:
     build_cmd.add_argument(
         "--foreground",
         action="store_true",
-        help="Wait for post-processing before returning. Default under "
-             "CRG_FAST_ENGINE in a terminal: return once every file is stored "
-             "and post-process in a background process.",
+        help="Wait for post-processing before returning. Default in a "
+             "terminal: return once every file is stored and post-process in "
+             "a background process.",
     )
 
     # update
