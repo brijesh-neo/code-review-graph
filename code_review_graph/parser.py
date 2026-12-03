@@ -1283,9 +1283,13 @@ _FAST_ENGINE_GRAMMARS = frozenset({"python", "javascript", "typescript", "tsx"})
 
 
 def fast_engine_enabled() -> bool:
-    """True when ``CRG_FAST_ENGINE`` turns the native engine on (off by default)."""
+    """True unless ``CRG_FAST_ENGINE`` turns the fast engine off (``0``/``false``/``no``/``off``).
+
+    Its Python-side paths run everywhere; the native parts also need the
+    ``crg_fast`` module and fall back to Python without it.
+    """
     value = os.environ.get("CRG_FAST_ENGINE", "").strip().lower()
-    return value in {"1", "true", "yes", "on"}
+    return value not in {"0", "false", "no", "off"}
 
 
 def _fast_engine_parser(language_pack, grammar: str):

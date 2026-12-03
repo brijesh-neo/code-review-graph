@@ -1421,6 +1421,11 @@ def _ensure_project_marker(repo_root: Path) -> None:
         _create_data_dir(repo_root / ".code-review-graph")
 
 
+def _stored_kwargs(report) -> dict:
+    """Only a background build's child reports back when its files are stored."""
+    return {"on_stored": report} if report is not None else {}
+
+
 def _enrich_kwargs(args) -> dict:
     """``--enrich`` asks for Jedi; without it the env var decides (see full_build)."""
     return {"enrich": True} if getattr(args, "enrich", False) else {}
@@ -1434,6 +1439,32 @@ _BUILD_NEXT_STEP = (
 )
 
 
+def _print_build_result(args, result: dict, pp: str, repo_root: Path) -> None:
+    """The lines ``build`` prints for a finished or handed-off build."""
+    parsed = result.get("files_parsed", 0)
+    nodes = result.get("total_nodes", 0)
+    edges = result.get("total_edges", 0)
+    if args.quiet:
+        return
+    print(
+        f"Full build: {parsed} files, {nodes} nodes, {edges} edges "
+        f"(postprocess={pp})"
+    )
+    if result.get("errors"):
+        print(f"Errors: {len(result['errors'])}")
+    if parsed == 0 and not result.get("errors"):
+        # An empty graph is a working build of the wrong folder far
+        # more often than a project with nothing in it.
+        sys.stdout.flush()
+        print(
+            f"Warning: no source files found under {repo_root}. "
+            "Is this the project root?",
+            file=sys.stderr,
+        )
+    elif parsed:
+        print(_BUILD_NEXT_STEP)
+
+
 def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> None:
     """Run writers before the generic CLI store initialization."""
     from .incremental import assert_graph_serves_root, get_db_path
@@ -1445,6 +1476,19 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
             if getattr(args, "skip_postprocess", False)
             else ("minimal" if getattr(args, "skip_flows", False) else "full")
         )
+        from . import background_build
+
+        if background_build.wanted(getattr(args, "foreground", False), pp):
+            log_path = get_db_path(repo_root, read_only=True).parent / background_build.LOG_NAME
+            stored, pid = background_build.run_child(sys.argv[1:], log_path)
+            _print_build_result(args, stored, pp, repo_root)
+            if not args.quiet:
+                print(
+                    f"Post-processing continues in the background (pid {pid}); "
+                    f"until it ends, lookups may be incomplete. Log: {log_path}. "
+                    "Use --foreground to wait for it."
+                )
+            return
         from .tools.build import build_or_update_graph
 
         previous_disable = logging.root.manager.disable
@@ -1457,6 +1501,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                 repo_root=str(repo_root),
                 postprocess=pp,
                 wait_for_lock=getattr(args, "wait", False),
+                **_stored_kwargs(background_build.stored_reporter()),
                 **_enrich_kwargs(args),
                 **embedding_refresh_kwargs,
                 **_follow_symlinks_kwargs(args),
@@ -1464,27 +1509,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
         finally:
             logging.disable(previous_disable)
         _exit_if_contended(result)
-        parsed = result.get("files_parsed", 0)
-        nodes = result.get("total_nodes", 0)
-        edges = result.get("total_edges", 0)
-        if not args.quiet:
-            print(
-                f"Full build: {parsed} files, {nodes} nodes, {edges} edges "
-                f"(postprocess={pp})"
-            )
-            if result.get("errors"):
-                print(f"Errors: {len(result['errors'])}")
-            if parsed == 0 and not result.get("errors"):
-                # An empty graph is a working build of the wrong folder far
-                # more often than a project with nothing in it.
-                sys.stdout.flush()
-                print(
-                    f"Warning: no source files found under {repo_root}. "
-                    "Is this the project root?",
-                    file=sys.stderr,
-                )
-            elif parsed:
-                print(_BUILD_NEXT_STEP)
+        _print_build_result(args, result, pp, repo_root)
 
     elif args.command == "update":
         pp = (
@@ -2072,6 +2097,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="If a build for this repository is already running, wait for it "
              "to finish instead of skipping. Default: report the overlap and "
              "exit without re-parsing the same files.",
+    )
+    build_cmd.add_argument(
+        "--foreground",
+        action="store_true",
+        help="Wait for post-processing before returning. Default in a "
+             "terminal: return once every file is stored and post-process in "
+             "a background process.",
     )
 
     # update

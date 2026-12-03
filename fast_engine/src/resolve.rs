@@ -248,12 +248,33 @@ fn is_absolute_path(path: &str) -> R<bool> {
         return Ok(true);
     }
     if path.starts_with('\\') {
-        // A UNC share or a rooted path: not worth spelling out here.
-        return Err(Fail::Back);
+        // A UNC share or a rooted path: Python's answer changes between
+        // versions (3.12 and 3.13 differ), so ask the running interpreter.
+        // Rare enough that the round trip costs nothing.
+        return python_is_absolute(path);
     }
     let mut chars = path.chars();
     let (_, second, third) = (chars.next(), chars.next(), chars.next());
     Ok(second == Some(':') && matches!(third, Some('\\' | '/')))
+}
+
+/// `is_absolute_path` as the running Python's `pathlib` answers it.
+fn python_is_absolute(path: &str) -> R<bool> {
+    Python::attach(|py| -> PyResult<bool> {
+        let pathlib = py.import("pathlib")?;
+        for class in ["PurePosixPath", "PureWindowsPath"] {
+            let absolute = pathlib
+                .getattr(class)?
+                .call1((path,))?
+                .call_method0("is_absolute")?
+                .is_truthy()?;
+            if absolute {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .map_err(|_| Fail::Back)
 }
 
 /// `_parent_dir`.
@@ -2235,6 +2256,74 @@ fn write_rows(db: *mut ffi::sqlite3, rows: &[(i64, RowWrite)]) -> R<()> {
     Ok(())
 }
 
+/// The certainty step's row for *edge*.
+fn current_of(edge: &Edge) -> Current<'_> {
+    Current {
+        id: edge.id,
+        kind: if edge.kind == 2 { Kind::TestedBy } else { Kind::Target },
+        source: edge.source.as_deref(),
+        target: edge.target.as_deref(),
+        extra: edge.extra.as_deref(),
+        tier: edge.tier.as_deref(),
+        resolution: edge.resolution.as_deref(),
+        confidence: &edge.confidence,
+    }
+}
+
+/// `certainty::decide` for every row of *folding*, split over the
+/// machine's cores: the rows whose decision is not `Same`, in row order.
+/// Rows that need a connection come back as `Lookup`; a part stops at its
+/// first error, which ends the list.
+fn decide_on_threads(
+    folding: &Folding,
+    names: &std::collections::HashSet<Vec<u8>>,
+    settings: &Settings,
+) -> Vec<(usize, Result<Decision, String>)> {
+    let total = folding.edges.len();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+    let chunk = total.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..total)
+            .step_by(chunk)
+            .map(|start| {
+                scope.spawn(move || {
+                    let mut folded = Folded::default();
+                    let mut found = Vec::new();
+                    for pos in start..(start + chunk).min(total) {
+                        let current = current_of(folding.edge(pos));
+                        match certainty::decide(&current, names, settings, None, &mut folded) {
+                            Ok(Decision::Same) => {}
+                            Ok(decision) => found.push((pos, Ok(decision))),
+                            Err(message) => {
+                                found.push((pos, Err(message)));
+                                break;
+                            }
+                        }
+                    }
+                    found
+                })
+            })
+            .collect();
+        let mut decided = Vec::new();
+        for (handle, start) in handles.into_iter().zip((0..total).step_by(chunk)) {
+            match handle.join() {
+                Ok(found) => {
+                    let failed = found.last().is_some_and(|(_, r)| r.is_err());
+                    decided.extend(found);
+                    if failed {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    decided.push((start, Err("decide thread panicked".to_string())));
+                    break;
+                }
+            }
+        }
+        decided
+    })
+}
+
 /// A full `refresh_target_resolution` up to the collision pass, the
 /// inherited walk, the unbound settle and the certainty refresh, in one
 /// pass: the edges are read once, each pass runs on them in memory in the
@@ -2281,23 +2370,28 @@ pub fn stage_link_fold(
                 db,
                 "SELECT CASE WHEN json_valid(?1) THEN json_extract(?1, '$.confidence') END",
             )?;
+            // The certainty step reads each row alone, so the rows are
+            // decided on threads; the few whose confidence needs SQLite's
+            // JSON functions are decided again here, on this connection.
+            let mut decided = decide_on_threads(&folding, &names, &settings).into_iter().peekable();
             let mut folded = Folded::default();
             let mut resolution_changes: i64 = 0;
             let mut writes: Vec<(i64, RowWrite)> = Vec::new();
             for (pos, was) in edges.iter().enumerate() {
                 let now = folding.edge(pos);
-                let current = Current {
-                    id: now.id,
-                    kind: if now.kind == 2 { Kind::TestedBy } else { Kind::Target },
-                    source: now.source.as_deref(),
-                    target: now.target.as_deref(),
-                    extra: now.extra.as_deref(),
-                    tier: now.tier.as_deref(),
-                    resolution: now.resolution.as_deref(),
-                    confidence: &now.confidence,
+                let decision = match decided.next_if(|(at, _)| *at == pos) {
+                    Some((_, decision)) => decision?,
+                    None => Decision::Same,
                 };
-                let change = match certainty::decide(&current, &names, &settings, &lookup, db, &mut folded)? {
-                    Decision::Back => return Err(Fail::Back),
+                let decision = match decision {
+                    Decision::Lookup => {
+                        let current = current_of(now);
+                        certainty::decide(&current, &names, &settings, Some((&lookup, db)), &mut folded)?
+                    }
+                    decision => decision,
+                };
+                let change = match decision {
+                    Decision::Back | Decision::Lookup => return Err(Fail::Back),
                     Decision::Same => None,
                     Decision::Change(change) => Some(change),
                 };

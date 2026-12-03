@@ -56,7 +56,7 @@ def test_a_new_fast_graph_is_lean_and_reclaims_pages(tmp_path, fast):
 
 
 def test_the_default_engine_keeps_both_indexes(tmp_path, monkeypatch):
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     with GraphStore(tmp_path / "graph.db") as store:
         assert set(LEAN_DROPPED_EDGE_INDEXES) <= _indexes(store)
         assert _auto_vacuum(store) == 0
@@ -64,7 +64,7 @@ def test_the_default_engine_keeps_both_indexes(tmp_path, monkeypatch):
 
 def test_a_fast_open_drops_them_from_an_older_graph(tmp_path, monkeypatch):
     db = tmp_path / "graph.db"
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     GraphStore(db).close()
     monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     with GraphStore(db) as store:
@@ -95,7 +95,7 @@ def test_freed_pages_go_back_to_the_disk(tmp_path, fast):
 
 def test_an_older_graph_is_switched_over_once(tmp_path, monkeypatch):
     db = tmp_path / "graph.db"
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     with GraphStore(db) as store:
         _churn(store)
     monkeypatch.setenv("CRG_FAST_ENGINE", "1")
@@ -133,7 +133,7 @@ def test_a_default_open_puts_the_kind_index_back(tmp_path, monkeypatch):
     db = tmp_path / "graph.db"
     monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     GraphStore(db).close()
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     with GraphStore(db) as store:
         assert "idx_edges_kind" in _indexes(store)
         plan = store._conn.execute(

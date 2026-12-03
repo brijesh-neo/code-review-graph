@@ -30,7 +30,11 @@ from pathlib import Path
 
 import pytest
 
-from code_review_graph.graph import LEAN_DROPPED_EDGE_INDEXES, GraphStore
+from code_review_graph.graph import (
+    DEFERRED_EDGE_INDEXES,
+    LEAN_DROPPED_EDGE_INDEXES,
+    GraphStore,
+)
 from code_review_graph.incremental import full_build
 from code_review_graph.tools.build import build_or_update_graph
 
@@ -127,6 +131,14 @@ def _dump(db: Path) -> list[str]:
                 ).fetchall()
             except sqlite3.OperationalError:
                 continue  # FTS shadow tables that cannot be read directly
+            if table == "sqlite_stat1":
+                # A fast first build analyses the deferred edge indexes after
+                # its resolvers, over resolved rows, so their numbers may
+                # differ; each must still have a row.
+                rows = [
+                    (row[0], row[1], "-") if row[1] in DEFERRED_EDGE_INDEXES else row
+                    for row in rows
+                ]
             body = sorted(
                 "\t".join(repr(v) for v in row) for row in rows
                 if not (table == "metadata" and row[0] in _TIME_METADATA)
@@ -134,10 +146,12 @@ def _dump(db: Path) -> list[str]:
             )
             lines.append(f"TABLE {table} {len(body)}")
             lines.extend(body)
-            indexes = [
+            # A fast first build creates some edge indexes after its
+            # resolvers, so only the set of indexes is compared, not their order.
+            indexes = sorted(
                 tuple(row)[1:] for row in conn.execute(f"PRAGMA index_list({table!r})")
                 if row[1] not in LEAN_DROPPED_EDGE_INDEXES
-            ]
+            )
             lines.append(f"INDEXES {table} {indexes}")
         return lines
     finally:
@@ -149,7 +163,7 @@ def _build(repo: Path, monkeypatch: pytest.MonkeyPatch, fast: bool) -> list[str]
     if fast:
         monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     else:
-        monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+        monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     result = build_or_update_graph(full_rebuild=True, repo_root=str(repo))
     assert result["status"] == "ok", result
     return _dump(repo / ".code-review-graph" / "graph.db")
@@ -256,7 +270,7 @@ def _rebuild_over(
     if fast:
         monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     else:
-        monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+        monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     result = build_or_update_graph(full_rebuild=True, repo_root=str(repo))
     # "partial": the file made to fail to parse is reported.
     assert result["status"] in {"ok", "partial"}, result

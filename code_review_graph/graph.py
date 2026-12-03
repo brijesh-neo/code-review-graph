@@ -12,6 +12,7 @@ import functools
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
@@ -1135,6 +1136,13 @@ BUILD_CACHE_KIB = 100 * 1024
 BUILD_MMAP_BYTES = 1024 * 1024 * 1024
 
 
+DEFERRED_EDGE_INDEXES = frozenset({
+    "idx_edges_target_kind",
+    "idx_edges_source_kind",
+    "idx_edges_kind_target_resolution",
+})
+
+
 class GraphStore:
     """SQLite-backed code knowledge graph."""
 
@@ -1432,6 +1440,34 @@ class GraphStore:
             self._conn.execute(f"PRAGMA mmap_size={previous_mmap}")
             self._conn.execute("PRAGMA shrink_memory")
 
+    @contextmanager
+    def first_build_journal(self) -> Iterator[None]:
+        """Write a build over an empty graph with a rollback journal, then go back to WAL.
+
+        In WAL mode every page a build writes goes to the WAL first and is
+        copied into the database by the checkpoint after it: on a large repo
+        that copy took tens of seconds. A rollback journal writes new pages to
+        the database once and journals only pages that already existed, which
+        an empty graph has almost none of. Only the build's own connection may
+        have the file open for the switch; otherwise SQLite keeps WAL and
+        nothing changes. Readers that open the graph during a first build may
+        wait for a commit, as they would for any writer in rollback mode.
+        """
+        switched = False
+        if not self.read_only and not self._conn.in_transaction:
+            try:
+                row = self._conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+                switched = row is not None and str(row[0]).lower() == "delete"
+            except sqlite3.OperationalError as exc:
+                logger.debug("Kept WAL for the first build: %s", exc)
+        try:
+            yield
+        finally:
+            if switched:
+                if self._conn.in_transaction:
+                    self._conn.commit()
+                self._conn.execute("PRAGMA journal_mode=WAL")
+
     def shrink_memory(self, clear_nx_cache: bool = True) -> None:
         """Release cached in-memory structures and shrink SQLite page cache."""
         if clear_nx_cache:
@@ -1498,7 +1534,40 @@ class GraphStore:
             return False
         return True
 
+    def create_deferred_indexes(self) -> None:
+        """Build the edge indexes a first build left for after its resolvers."""
+        later: Optional[list[tuple[str, str]]] = getattr(self, "_deferred_indexes", None)
+        self._deferred_indexes: Optional[list[tuple[str, str]]] = None
+        if not later:
+            return
+        if self._conn.in_transaction:
+            self._conn.commit()
+        with self._sort_threads():
+            for _name, sql in later:
+                self._conn.execute(sql)
+        self._conn.commit()
+        # The build's ANALYZE ran before these existed. Their statistics are
+        # taken now, over the resolved rows the queries will read.
+        try:
+            self._conn.execute("PRAGMA analysis_limit=1000")
+            for name, _sql in later:
+                if name in DEFERRED_EDGE_INDEXES:
+                    self._conn.execute(f'ANALYZE "{name}"')  # nosec B608
+            self._conn.commit()
+        except sqlite3.OperationalError as exc:
+            self._conn.rollback()
+            logger.warning("Could not refresh query planner statistics: %s", exc)
+
     def close(self) -> None:
+        try:
+            if getattr(self, "_deferred_indexes", None):
+                # Closing drops an open transaction anyway; the indexes must
+                # not commit it.
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                self.create_deferred_indexes()
+        except sqlite3.Error as exc:
+            logger.warning("Could not build the deferred edge indexes: %s", exc)
         # No gc.collect() here: every MCP tool call opens and closes a store,
         # and a full collection costs ~10 ms or more per call. Builds release
         # memory once, through shrink_memory(), when they finish.
@@ -2382,10 +2451,39 @@ class GraphStore:
                     "AND tbl_name IN ('edges', 'nodes')"
                 )
             }
-            for name, sql in indexes:
-                if name not in present:
-                    self._conn.execute(sql)
+            missing = [sql for name, sql in indexes if name not in present]
+            if fresh is not None:
+                # Resolvers rewrite endpoints and resolution on a share of the
+                # rows; with these indexes in place each such write updated
+                # them too. They are built after those passes instead
+                # (create_deferred_indexes), before anything looks rows up by
+                # endpoint.
+                later = [
+                    (name, sql) for name, sql in indexes
+                    if name not in present and name in DEFERRED_EDGE_INDEXES
+                ]
+                self._deferred_indexes = later
+                missing = [sql for sql in missing if all(sql != s for _n, s in later)]
+            if missing:
+                with self._sort_threads():
+                    for sql in missing:
+                        self._conn.execute(sql)
             self._conn.commit()
+
+    @contextmanager
+    def _sort_threads(self) -> Iterator[None]:
+        """Let SQLite sort on helper threads while indexes are built in bulk.
+
+        ``CREATE INDEX`` sorts every row; with ``PRAGMA threads`` the sorter
+        runs its merge passes in parallel. The index is the same either way.
+        """
+        previous = int(self._conn.execute("PRAGMA threads").fetchone()[0])
+        wanted = min(8, os.cpu_count() or 1)
+        self._conn.execute(f"PRAGMA threads={int(wanted)}")
+        try:
+            yield
+        finally:
+            self._conn.execute(f"PRAGMA threads={int(previous)}")
 
     def takes_rows_blobs(self) -> bool:
         """Whether :meth:`store_file_batch` stores ``RowsBlob`` rows natively now."""
@@ -4256,6 +4354,7 @@ class GraphStore:
             folded = self._native_link_fold()
             if folded >= 0:
                 self._resolution_guessed = False
+                self.create_deferred_indexes()
                 self._settle_collision_endpoints(None)
                 return folded
             self._resolve_inherited_endpoints()

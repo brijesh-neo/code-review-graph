@@ -411,6 +411,7 @@ fn crg_fast(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Tree>()?;
     module.add_class::<Node>()?;
     module.add_function(wrap_pyfunction!(discover::regular_text_files, module)?)?;
+    module.add_function(wrap_pyfunction!(discover::hash_files, module)?)?;
     module.add_function(wrap_pyfunction!(discover::package_json_dirs, module)?)?;
     module.add_function(wrap_pyfunction!(python_receivers::python_receiver_walk, module)?)?;
     module.add_function(wrap_pyfunction!(python_receivers::python_scan_declarations, module)?)?;

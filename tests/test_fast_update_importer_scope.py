@@ -127,7 +127,7 @@ def _updated(
     shutil.copytree(base, repo)
     data = tmp_path / f"{label}-data"
     monkeypatch.setenv("CRG_DATA_DIR", str(data))
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     assert build_or_update_graph(full_rebuild=True, repo_root=str(repo))["status"] == "ok"
     for files in commits:
         _commit(repo, files)
@@ -137,7 +137,7 @@ def _updated(
         monkeypatch.setenv("CRG_FAST_ENGINE", "1")
     result = build_or_update_graph(repo_root=str(repo))
     assert result["status"] == "ok", result
-    monkeypatch.delenv("CRG_FAST_ENGINE", raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     return data / "graph.db"
 
 

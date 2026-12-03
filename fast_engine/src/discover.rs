@@ -76,6 +76,66 @@ pub fn regular_text_files(py: Python<'_>, paths: Vec<String>, threads: usize) ->
     })
 }
 
+/// One file's SHA-256 as lowercase hex and whether its head holds no NUL, or
+/// `None` when it cannot be read (`Path.read_bytes` raising `OSError`).
+fn hash_file(path: &str) -> Option<(String, bool)> {
+    use sha2::{Digest, Sha256};
+    let raw = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(&raw);
+    let mut hex = String::with_capacity(64);
+    for byte in digest.iter() {
+        hex.push(char::from_digit(u32::from(byte >> 4), 16)?);
+        hex.push(char::from_digit(u32::from(byte & 15), 16)?);
+    }
+    let head = &raw[..raw.len().min(BINARY_PROBE_BYTES)];
+    Some((hex, memchr::memchr(0, head).is_none()))
+}
+
+/// For each path: `(sha256 hex, no NUL in the first 8192 bytes)`, or `None`
+/// when reading it fails. Same answers as reading and hashing in Python.
+#[pyfunction]
+pub fn hash_files(
+    py: Python<'_>,
+    paths: Vec<String>,
+    threads: usize,
+) -> Vec<Option<(String, bool)>> {
+    py.detach(|| {
+        let workers = threads.clamp(1, 64).min(paths.len().max(1));
+        if workers == 1 {
+            return paths.iter().map(|p| hash_file(p)).collect();
+        }
+        const BLOCK: usize = 32;
+        let next = AtomicUsize::new(0);
+        let found: Vec<Vec<(usize, Option<(String, bool)>)>> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let (next, paths) = (&next, &paths);
+                    scope.spawn(move || {
+                        let mut mine = Vec::new();
+                        loop {
+                            let start = next.fetch_add(BLOCK, Ordering::Relaxed);
+                            if start >= paths.len() {
+                                break;
+                            }
+                            let end = (start + BLOCK).min(paths.len());
+                            for (i, path) in paths[start..end].iter().enumerate() {
+                                mine.push((start + i, hash_file(path)));
+                            }
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let mut out: Vec<Option<(String, bool)>> = vec![None; paths.len()];
+        for (i, answer) in found.into_iter().flatten() {
+            out[i] = answer;
+        }
+        out
+    })
+}
+
 /// One directory of a walk: its subdirectories and whether it holds `package.json`.
 fn list_directory(dir: &Path) -> Option<(Vec<std::ffi::OsString>, bool)> {
     let entries = std::fs::read_dir(dir).ok()?;

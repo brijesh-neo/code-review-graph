@@ -349,7 +349,7 @@ def test_python_reexport_rename_matches_full_build(tmp_path, monkeypatch):
     count is the legacy update's: with ``CRG_FAST_ENGINE`` an importer whose
     parse cannot change keeps its rows.
     """
-    monkeypatch.delenv('CRG_FAST_ENGINE', raising=False)
+    monkeypatch.setenv("CRG_FAST_ENGINE", "0")
     files = {
         'pkg/__init__.py': '',
         'pkg/fee.py': 'def calculate_fee(n):\n    return n + 2\n',
