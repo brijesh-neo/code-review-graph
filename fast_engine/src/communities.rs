@@ -287,12 +287,110 @@ pub(crate) fn read_nodes(db: *mut ffi::sqlite3, paths: &Paths, given: &NameWords
     Ok(nodes)
 }
 
-/// `_detect_file_based`, then `_dedupe_community_names`.
-fn detect(db: *mut ffi::sqlite3, paths: &Paths, nodes: &[Node], min_size: usize) -> R<Vec<Community>> {
-    let dir_parts: Vec<Vec<Cow<'_, str>>> = nodes
+/// Every node's id, stored qualified name and community, as
+/// `read_assignments` reads them, and the non-File ones as `read_nodes`
+/// reads them; `row_of` gives each of those its row in `current`.
+struct NodeRows {
+    nodes: Vec<Node>,
+    row_of: Vec<usize>,
+    current: Vec<(i64, String, Option<i64>)>,
+}
+
+const NODE_ROWS_SQL: &str = "SELECT id, qualified_name, community_id IS NULL, \
+     IFNULL(community_id, 0), kind, name, file_path, language, is_test FROM nodes";
+
+fn node_rows(rows: &Rows, given: &NameWords) -> R<NodeRows> {
+    let mut out = NodeRows { nodes: Vec::new(), row_of: Vec::new(), current: Vec::new() };
+    while rows.step()? {
+        let id = rows.int(0)?;
+        let stored = rows.stored(1)?.ok_or(Fail::Back)?.to_owned();
+        let community = if rows.truthy(2)? { None } else { Some(rows.int(3)?) };
+        // `kind != 'File'`: a NULL kind is left out, any other non-text
+        // kind hands back as `read_nodes` would on reading it.
+        if rows.stored(4)?.is_some_and(|kind| kind != "File") {
+            let name = rows.req(5)?;
+            let words = if name.is_ascii() {
+                None
+            } else {
+                Some(given.get(&name).ok_or(Fail::Back)?.clone())
+            };
+            out.nodes.push(Node {
+                qualified_name: rows.req(1)?,
+                kind: rows.req(4)?,
+                name,
+                file_path: rows.req(6)?,
+                language: rows.text(7)?.unwrap_or_default(),
+                is_test: rows.truthy(8)?,
+                words,
+            });
+            out.row_of.push(out.current.len());
+        }
+        out.current.push((id, stored, community));
+    }
+    Ok(out)
+}
+
+/// One read of the nodes table for both `read_nodes` and
+/// `read_assignments`, split by id range when the job may (see
+/// `shards.rs`). Both plain reads scan the table in id order, and the parts
+/// are joined in range order, so the rows come in the same order.
+fn read_node_rows(db: *mut ffi::sqlite3, paths: &Paths, given: &NameWords) -> R<NodeRows> {
+    let parts = match crate::shards::plan(db, "nodes")? {
+        Some(plan) => crate::shards::scan(
+            &plan,
+            &format!("{NODE_ROWS_SQL} WHERE id BETWEEN ?1 AND ?2"),
+            paths,
+            |rows| node_rows(rows, given),
+        )?,
+        None => vec![node_rows(&Rows::new(db, NODE_ROWS_SQL, paths)?, given)?],
+    };
+    let mut parts = parts.into_iter();
+    let mut out = parts.next().unwrap_or(NodeRows {
+        nodes: Vec::new(),
+        row_of: Vec::new(),
+        current: Vec::new(),
+    });
+    for part in parts {
+        let offset = out.current.len();
+        out.nodes.extend(part.nodes);
+        out.row_of.extend(part.row_of.into_iter().map(|row| row + offset));
+        out.current.extend(part.current);
+    }
+    Ok(out)
+}
+
+/// `_detect_file_based`, then `_dedupe_community_names`. *stored_qn* holds
+/// each node's qualified name as stored.
+fn detect(
+    db: *mut ffi::sqlite3,
+    paths: &Paths,
+    nodes: &[Node],
+    stored_qn: &[&str],
+    min_size: usize,
+) -> R<Vec<Community>> {
+    // Nodes share files, so the directory work is done once per distinct
+    // path, in the order paths first appear among the nodes. A group's first
+    // file holds its first node, so groups come out in the order the
+    // per-node walk makes them, with the same members in the same order.
+    let mut file_slot: HashMap<&str, usize> = HashMap::default();
+    let mut files: Vec<&str> = Vec::new();
+    let mut file_nodes: Vec<usize> = Vec::new();
+    let node_file: Vec<usize> = nodes
         .iter()
         .map(|n| {
-            let mut segments = path_segments(&n.file_path);
+            let slot = *file_slot.entry(n.file_path.as_str()).or_insert_with(|| {
+                files.push(n.file_path.as_str());
+                file_nodes.push(0);
+                files.len() - 1
+            });
+            file_nodes[slot] += 1;
+            slot
+        })
+        .collect();
+    let dir_parts: Vec<Vec<Cow<'_, str>>> = files
+        .iter()
+        .map(|path| {
+            let mut segments = path_segments(path);
             segments.pop();
             segments.retain(|s| !s.is_empty());
             segments
@@ -309,16 +407,19 @@ fn detect(db: *mut ffi::sqlite3, paths: &Paths, nodes: &[Node], min_size: usize)
             }
         }
     }
-    let file_stems: Vec<String> = nodes
+    let file_stems: Vec<String> = files
         .iter()
-        .map(|n| {
-            let segments = path_segments(&n.file_path);
+        .map(|path| {
+            let segments = path_segments(path);
             stem(&segments[segments.len() - 1]).to_string()
         })
         .collect();
-    let group_at_depth = |depth: usize| -> Vec<(String, Vec<usize>)> {
-        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    // Each group's key and node count, and each file's group.
+    let group_at_depth = |depth: usize| -> (Vec<String>, Vec<usize>, Vec<usize>) {
+        let mut keys: Vec<String> = Vec::new();
+        let mut sizes: Vec<usize> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::default();
+        let mut of_file = Vec::with_capacity(files.len());
         for (at, parts) in dir_parts.iter().enumerate() {
             let remainder = &parts[prefix_len.min(parts.len())..];
             let key = if remainder.is_empty() {
@@ -326,28 +427,37 @@ fn detect(db: *mut ffi::sqlite3, paths: &Paths, nodes: &[Node], min_size: usize)
             } else {
                 remainder[..depth.min(remainder.len())].join("/")
             };
-            match index.get(&key) {
-                Some(&slot) => groups[slot].1.push(at),
+            let slot = match index.get(&key) {
+                Some(&slot) => slot,
                 None => {
-                    index.insert(key.clone(), groups.len());
-                    groups.push((key, vec![at]));
+                    index.insert(key.clone(), keys.len());
+                    keys.push(key);
+                    sizes.push(0);
+                    keys.len() - 1
                 }
-            }
+            };
+            sizes[slot] += file_nodes[at];
+            of_file.push(slot);
         }
-        groups
+        (keys, sizes, of_file)
     };
     let max_depth = dir_parts.iter().map(|p| p.len().saturating_sub(prefix_len)).max().unwrap_or(0);
     let mut best = group_at_depth(1);
     for depth in 1..=max_depth {
         let groups = if depth == 1 { std::mem::take(&mut best) } else { group_at_depth(depth) };
-        let qualifying = groups.iter().filter(|(_, m)| m.len() >= min_size).count();
+        let qualifying = groups.1.iter().filter(|&&size| size >= min_size).count();
         best = groups;
         if qualifying >= 10 {
             break;
         }
     }
+    let (keys, sizes, of_file) = best;
+    let mut members: Vec<Vec<usize>> = sizes.iter().map(|&size| Vec::with_capacity(size)).collect();
+    for (at, &file) in node_file.iter().enumerate() {
+        members[of_file[file]].push(at);
+    }
     let pending: Vec<(String, Vec<usize>)> =
-        best.into_iter().filter(|(_, m)| m.len() >= min_size).collect();
+        keys.into_iter().zip(members).filter(|(_, m)| m.len() >= min_size).collect();
 
     // _compute_cohesion_batch: the last community holding a name wins.
     let mut qn_to_idx: HashMap<&str, usize> = HashMap::default();
@@ -356,14 +466,13 @@ fn detect(db: *mut ffi::sqlite3, paths: &Paths, nodes: &[Node], min_size: usize)
             qn_to_idx.insert(nodes[m].qualified_name.as_str(), idx);
         }
     }
-    // The same lookup keyed by stored form, for the stored values that
-    // restore to a member's name: an edge endpoint that matches one needs no
+    // The same lookup keyed by each member's stored name, which restores to
+    // its qualified name: an edge endpoint that matches one needs no
     // restored copy. Any other value is restored and looked up as before.
-    let mut stored_to_idx: HashMap<String, usize> = HashMap::default();
-    for (&qn, &idx) in &qn_to_idx {
-        let stored = paths.strip(qn);
-        if paths.restore(&stored).as_ref() == qn {
-            stored_to_idx.insert(stored.into_owned(), idx);
+    let mut stored_to_idx: HashMap<&str, usize> = HashMap::default();
+    for (_, members) in &pending {
+        for &m in members {
+            stored_to_idx.insert(stored_qn[m], qn_to_idx[nodes[m].qualified_name.as_str()]);
         }
     }
     let lookup = |raw: &str| -> Option<usize> {
@@ -508,8 +617,13 @@ fn dedupe_names(communities: &mut [Community], nodes: &[Node]) {
 }
 
 /// `store_communities` for communities the file detector made.
-fn store(db: *mut ffi::sqlite3, paths: &Paths, nodes: &[Node], communities: &[Community]) -> R<i64> {
-    let current = crate::leiden::read_assignments(db, paths)?;
+fn store(
+    db: *mut ffi::sqlite3,
+    paths: &Paths,
+    nodes: &[Node],
+    communities: &[Community],
+    current: &[(i64, String, Option<i64>)],
+) -> R<i64> {
     let mut table = crate::leiden::CommunityTable::open(db, paths)?;
     let mut wanted: HashMap<String, i64> = HashMap::default();
     for community in communities {
@@ -527,7 +641,7 @@ fn store(db: *mut ffi::sqlite3, paths: &Paths, nodes: &[Node], communities: &[Co
         }
     }
     table.finish(db)?;
-    crate::leiden::write_assignments(db, &current, &wanted)?;
+    crate::leiden::write_assignments(db, current, &wanted)?;
     // Metadata values are not translated.
     if communities.is_empty() {
         let delete = Stmt::prepare(db, "DELETE FROM metadata WHERE key = ?")?;
@@ -556,9 +670,11 @@ pub fn stage_file_communities(
     let min_size = min_size.max(0) as usize;
     stage(Box::new(move |db| {
         run_job(|| {
-            let nodes = read_nodes(db, &paths, &words)?;
-            let communities = detect(db, &paths, &nodes, min_size)?;
-            store(db, &paths, &nodes, &communities)
+            let read = read_node_rows(db, &paths, &words)?;
+            let stored_qn: Vec<&str> =
+                read.row_of.iter().map(|&row| read.current[row].1.as_str()).collect();
+            let communities = detect(db, &paths, &read.nodes, &stored_qn, min_size)?;
+            store(db, &paths, &read.nodes, &communities, &read.current)
         })
     }))
 }
