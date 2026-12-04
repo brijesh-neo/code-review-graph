@@ -13,6 +13,7 @@ Usage:
     code-review-graph mcp [--auto-watch]
     code-review-graph visualize
     code-review-graph wiki
+    code-review-graph diagram {services,users,changes,flow,steps,sequence,all} [--out PATH]
     code-review-graph detect-changes [--base BASE] [--brief]
     code-review-graph register <path> [--alias name]
     code-review-graph unregister <path_or_alias>
@@ -196,6 +197,7 @@ _BANNER_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("docs", "Show one section of the reference docs"),
         ("visualize", "Draw the graph as an interactive page"),
         ("wiki", "Write a Markdown wiki from the graph"),
+        ("diagram", "Write Mermaid diagrams: services, users, changes, flow, steps, sequence"),
         ("context-history", "Show the saved-context log"),
     )),
     ("Serve and more", (
@@ -1027,6 +1029,7 @@ _PATH_REPO_COMMANDS = frozenset({
     "forget",
     "visualize",
     "wiki",
+    "diagram",
     "detect-changes",
     "dead-code",
     "serve",
@@ -1178,6 +1181,123 @@ def _print_tool_result(args, result, repo_root: "Path | None") -> None:
     if repo_root is not None:
         result = relative_to_cwd(result, str(repo_root), os.getcwd())
     print(encode(drop_repeated_fields(result)))
+
+
+def _steps_diagram(store, repo_root: Path, entry: str | None, kind: str) -> str:
+    """The steps or sequence diagram of the one function --entry names.
+
+    Exits 2 when --entry names no function or several.
+    """
+    from .sequence_flow import sequence_flow
+    from .step_flow import find_function, step_flow
+
+    if not entry:
+        print(f"Error: diagram {kind} needs --entry FUNCTION", file=sys.stderr)
+        raise SystemExit(2)
+    nodes = find_function(store, entry)
+    if not nodes:
+        print(f"Error: no Python, JavaScript or TypeScript function named {entry!r} "
+              "in the graph", file=sys.stderr)
+        raise SystemExit(2)
+    if len(nodes) > 1:
+        names = "\n  ".join(sorted(n.qualified_name for n in nodes))
+        print(f"Error: {entry!r} names {len(nodes)} functions; pass one of:\n  {names}",
+              file=sys.stderr)
+        raise SystemExit(2)
+    try:
+        draw = sequence_flow if kind == "sequence" else step_flow
+        return draw(store, str(repo_root), nodes[0])
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+
+
+def _run_diagram(args, repo_root: Path, store) -> None:
+    """Write or print the Mermaid diagrams the diagram command asked for.
+
+    "changes" is several small diagrams (an overview, one per service, the
+    flows touched), so its --out is a directory.
+    """
+    from . import mermaid
+
+    def draw(kind: str) -> dict[str, str]:
+        if kind == "services":
+            return {kind: mermaid.services_diagram(
+                store, repo_root, depth=args.depth, max_services=args.max_services,
+                include_tests=args.include_tests,
+            )}
+        if kind == "users":
+            return {kind: mermaid.users_diagram(
+                store, repo_root, depth=args.depth, max_services=args.max_services,
+                include_tests=args.include_tests,
+            )}
+        if kind == "flow":
+            return {kind: mermaid.flow_diagram(
+                store, repo_root, flow=args.flow, depth=args.depth,
+            )}
+        if kind in ("steps", "sequence"):
+            return {kind: _steps_diagram(store, repo_root, args.entry, kind)}
+        from .incremental import DEFAULT_REVIEW_BASE, discover_review_changes
+
+        notes: list[str] = []
+        changed, base = discover_review_changes(
+            repo_root, args.base or DEFAULT_REVIEW_BASE, notes=notes,
+        )
+        for note in notes:
+            print(f"Note: {note}", file=sys.stderr)
+        from .change_story import change_story
+
+        out = change_story(
+            store, repo_root, changed, base, depth=args.depth,
+            include_tests=args.include_tests, include_untracked=args.untracked,
+            base_name=args.base or DEFAULT_REVIEW_BASE,
+        )
+        if args.detail:
+            detail = mermaid.changes_diagrams(
+                store, repo_root, changed, base, depth=args.depth,
+                include_tests=args.include_tests,
+            )
+            out.update({f"detail/{stem}": text for stem, text in detail.items()
+                        if stem != "overview"})
+        return out
+
+    if args.update and args.kind in ("changes", "all"):
+        from .tools.build import build_or_update_graph
+
+        result = build_or_update_graph(full_rebuild=False, repo_root=str(repo_root))
+        if isinstance(result, dict) and result.get("status") == "error":
+            print(f"Note: graph update failed: {result.get('error')}", file=sys.stderr)
+
+    def write_all(out_dir: Path, diagrams: dict[str, str]) -> None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for stem, text in diagrams.items():
+            path = out_dir / f"{stem}.mmd"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            print(f"Wrote {path}")
+
+    if args.kind == "all":
+        if not args.out:
+            print("Error: diagram all needs --out DIRECTORY", file=sys.stderr)
+            raise SystemExit(2)
+        out_dir = Path(args.out).expanduser()
+        for kind in mermaid.KINDS:
+            diagrams = draw(kind)
+            write_all(out_dir / "changes" if kind == "changes" else out_dir, diagrams)
+        return
+    diagrams = draw(args.kind)
+    if args.out and args.kind == "changes":
+        write_all(Path(args.out).expanduser(), diagrams)
+    elif args.out:
+        path = Path(args.out).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(diagrams[args.kind], encoding="utf-8")
+        print(f"Wrote {path}")
+    else:
+        for i, (stem, text) in enumerate(diagrams.items()):
+            if len(diagrams) > 1:
+                print(("\n" if i else "") + f"%% ===== {stem}.mmd =====")
+            print(text, end="")
 
 
 def _run_standalone_tool_command(args) -> None:
@@ -2434,6 +2554,58 @@ def build_parser() -> argparse.ArgumentParser:
         help="External directory to store graph database (useful for network shares)"
     )
 
+    # diagram
+    diagram_cmd = sub.add_parser(
+        "diagram",
+        help="Write Mermaid (.mmd) diagrams: services, users, changes, flow, steps, sequence",
+    )
+    diagram_cmd.add_argument(
+        "kind",
+        choices=["services", "users", "changes", "flow", "steps", "sequence", "all"],
+        help="Which diagram to draw (all writes every kind into --out as a directory)",
+    )
+    diagram_cmd.add_argument(
+        "--out", "-o", default=None,
+        help="File to write (a directory for 'changes' and 'all'); prints to stdout when omitted",
+    )
+    diagram_cmd.add_argument(
+        "--depth", type=_positive_int, default=2,
+        help="Folder segments that name a service (default 2)",
+    )
+    diagram_cmd.add_argument(
+        "--base", default=None,
+        help="Git ref the 'changes' diagram compares against (default HEAD~1)",
+    )
+    diagram_cmd.add_argument(
+        "--flow", default=None,
+        help="Flow id or name for the 'flow' diagram (default: the most critical flow)",
+    )
+    diagram_cmd.add_argument(
+        "--entry", default=None,
+        help="steps, sequence: the Python, JS or TS function drawn (name, Class.name or "
+             "qualified name)",
+    )
+    diagram_cmd.add_argument(
+        "--max-services", type=_positive_int, default=30,
+        help="Largest number of services drawn (default 30)",
+    )
+    diagram_cmd.add_argument(
+        "--include-tests", action="store_true", help="Count test files as services too",
+    )
+    diagram_cmd.add_argument(
+        "--detail", action="store_true",
+        help="changes: also write detail/ (every changed symbol by service, stored flows)",
+    )
+    diagram_cmd.add_argument(
+        "--untracked", action="store_true",
+        help="changes: include files Git does not track yet",
+    )
+    diagram_cmd.add_argument(
+        "--update", action="store_true",
+        help="changes: update the graph first, so every call is drawn from it",
+    )
+    diagram_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
+
     # register
     register_cmd = sub.add_parser(
         "register", help="Register a repository in the multi-repo registry"
@@ -3438,6 +3610,7 @@ def _dispatch() -> None:
     _read_only_db_cmds = frozenset({
         "status",
         "detect-changes",
+        "diagram",
         "visualize",
         "wiki",
         "watch",
@@ -3753,6 +3926,9 @@ def _dispatch() -> None:
                 f"({total} total pages)"
             )
             print(f"Output: {wiki_dir}")
+
+        elif args.command == "diagram":
+            _run_diagram(args, repo_root, store)
 
         elif args.command == "detect-changes":
             from .changes import analyze_changes
