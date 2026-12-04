@@ -1166,6 +1166,85 @@ fn own_method_excluded(
 /// One pass's mutations: (endpoint, extra, id), and the resolved count.
 type Plan = (Vec<(String, String, i64)>, i64);
 
+/// For each (kind, raw key), the ids of the rows of that kind whose `extra`
+/// names the key, as a JSON array: the one part of the scoped pass's filter
+/// no index answers. One read of the table, in the id ranges of *plan* on
+/// parallel connections, or on *db* when there is no plan.
+fn bare_key_ids(
+    db: *mut ffi::sqlite3,
+    plan: Option<&crate::shards::Plan>,
+    paths: &Paths,
+    keys: &[(&str, &str)],
+) -> R<Vec<String>> {
+    match plan {
+        Some(plan) => bare_key_ids_in(plan, paths, keys),
+        None => {
+            let rows = Rows::new(db, &key_ids_sql(keys), paths)?;
+            rows.bind_int(1, i64::MIN)?;
+            rows.bind_int(2, i64::MAX)?;
+            Ok(key_ids_json(&[read_key_ids(&rows, keys)?], keys.len()))
+        }
+    }
+}
+
+/// [`bare_key_ids`] in the id ranges of *plan*.
+fn bare_key_ids_in(
+    plan: &crate::shards::Plan,
+    paths: &Paths,
+    keys: &[(&str, &str)],
+) -> R<Vec<String>> {
+    let parts = crate::shards::scan(plan, &key_ids_sql(keys), paths, |rows| {
+        read_key_ids(rows, keys)
+    })?;
+    Ok(key_ids_json(&parts, keys.len()))
+}
+
+/// The read of [`bare_key_ids`]: the id range is `?1`..`?2`, kind `i` is
+/// bound at `?(i + 3)`. Raw keys are the fixed resolver keys. `+kind` keeps
+/// the kind index out, so each range is read by id.
+fn key_ids_sql(keys: &[(&str, &str)]) -> String {
+    let mut which = String::from("CASE");
+    let mut filter = String::new();
+    for (i, (_, raw_key)) in keys.iter().enumerate() {
+        let term = format!("+kind = ?{} AND extra LIKE '%\"{raw_key}\"%'", i + 3);
+        which.push_str(&format!(" WHEN {term} THEN {i}"));
+        if i > 0 {
+            filter.push_str(" OR ");
+        }
+        filter.push_str(&format!("({term})"));
+    }
+    format!("SELECT id, {which} END FROM edges WHERE id BETWEEN ?1 AND ?2 AND ({filter})")
+}
+
+fn read_key_ids(rows: &Rows, keys: &[(&str, &str)]) -> R<Vec<Vec<i64>>> {
+    for (i, (kind, _)) in keys.iter().enumerate() {
+        rows.bind_text((i + 3) as c_int, kind)?;
+    }
+    let mut ids = vec![Vec::new(); keys.len()];
+    while rows.step()? {
+        let slot = usize::try_from(rows.int(1)?).map_err(|_| Fail::Back)?;
+        ids.get_mut(slot).ok_or(Fail::Back)?.push(rows.int(0)?);
+    }
+    Ok(ids)
+}
+
+/// Each key's ids, from the parts in range order, as a JSON array.
+fn key_ids_json(parts: &[Vec<Vec<i64>>], count: usize) -> Vec<String> {
+    (0..count)
+        .map(|slot| {
+            let mut json = String::from("[");
+            for id in parts.iter().flat_map(|part| &part[slot]) {
+                if json.len() > 1 {
+                    json.push(',');
+                }
+                json.push_str(&id.to_string());
+            }
+            json.push(']');
+            json
+        })
+        .collect()
+}
+
 fn plan_pass(
     db: *mut ffi::sqlite3,
     paths: &Paths,
@@ -1174,6 +1253,7 @@ fn plan_pass(
     kind: &str,
     target_endpoint: bool,
     scope_floor: Option<i64>,
+    key_ids: Option<&str>,
 ) -> R<Plan> {
     let (raw_key, base_sql, endpoint_index, caller_index): (&str, &str, c_int, c_int) =
         if target_endpoint {
@@ -1196,16 +1276,31 @@ fn plan_pass(
             )
         };
     // `_resolve_bare_endpoints(scoped=True)`: only the edges the last change
-    // capture can have moved; the rest are already at the answer.
+    // capture can have moved; the rest are already at the answer. The rows
+    // are looked up by id in a superset of that filter, which then applies
+    // as written: as an OR of its parts it would walk every row of the kind.
     let mut sql = base_sql.to_string();
+    let mut found_keys = String::new();
     if scope_floor.is_some() {
         let (endpoint_column, caller_column) = if target_endpoint {
             ("target_qualified", "source_qualified")
         } else {
             ("source_qualified", "target_qualified")
         };
+        if key_ids.is_none() {
+            let plan = crate::shards::plan(db, "edges")?;
+            found_keys = bare_key_ids(db, plan.as_ref(), paths, &[(kind, raw_key)])?
+                .pop()
+                .ok_or(Fail::Back)?;
+        }
         sql.push_str(&format!(
-            " AND (id > ? \
+            " AND id IN (SELECT id FROM edges WHERE id > ?2 \
+             UNION SELECT id FROM temp.crg_dirty_edge \
+             UNION SELECT id FROM edges WHERE file_path IN (SELECT path FROM temp.crg_dirty_file) \
+             UNION SELECT id FROM edges WHERE {endpoint_column} IN (SELECT name FROM temp.crg_dirty_name) \
+             UNION SELECT id FROM edges WHERE {caller_column} IN (SELECT qn FROM temp.crg_dirty_qn) \
+             UNION SELECT value FROM json_each(?3)) \
+             AND (id > ?2 \
              OR id IN (SELECT id FROM temp.crg_dirty_edge) \
              OR file_path IN (SELECT path FROM temp.crg_dirty_file) \
              OR {endpoint_column} IN (SELECT name FROM temp.crg_dirty_name) \
@@ -1219,6 +1314,7 @@ fn plan_pass(
     rows.bind_text(1, kind)?;
     if let Some(floor) = scope_floor {
         rows.bind_int(2, floor)?;
+        rows.bind_text(3, key_ids.unwrap_or(&found_keys))?;
     }
     let empty_set: HashSet<String> = HashSet::default();
     let mut updates = Vec::new();
@@ -1478,7 +1574,7 @@ pub fn stage_bare_resolve(
                 Inheritance::new(tables, &context.import_targets, &context.raw_imports);
             let (updates, resolved) =
                 plan_pass(
-                    db, &paths, &context, &inheritance, &kind, target_endpoint, scope_floor,
+                    db, &paths, &context, &inheritance, &kind, target_endpoint, scope_floor, None,
                 )?;
             write_pass(db, &paths, target_endpoint, &updates)?;
             Ok(resolved)
@@ -1498,15 +1594,45 @@ pub fn stage_bare_resolve_pair(codec: CodecFields, scope_floor: Option<i64>) -> 
     let paths = paths_from(codec);
     stage(Box::new(move |db| {
         run_job(|| {
-            let (context, tables) = read_context(db, &paths)?;
+            // Both passes' keyed rows, read before the first write, beside
+            // the context, while the job's snapshot allows parallel reads. The
+            // CALLS pass writes no TESTED_BY row, so the second list is still
+            // the one that pass would read.
+            const KEYS: [(&str, &str); 2] =
+                [("CALLS", "bare_call_target"), ("TESTED_BY", "bare_tested_by_source")];
+            let plan = match scope_floor {
+                Some(_) => crate::shards::plan(db, "edges")?,
+                None => None,
+            };
+            let (context, tables, keys) = std::thread::scope(|scope| {
+                let keys = plan.as_ref().map(|plan| {
+                    let paths = &paths;
+                    scope.spawn(move || bare_key_ids_in(plan, paths, &KEYS))
+                });
+                let context = read_context(db, &paths);
+                let keys = match keys {
+                    Some(handle) => Some(handle.join().unwrap_or(Err(Fail::Back))),
+                    None => None,
+                };
+                context.map(|(context, tables)| (context, tables, keys))
+            })?;
+            let mut keys = match (scope_floor, keys) {
+                (None, _) => Vec::new(),
+                (Some(_), Some(keys)) => keys?,
+                (Some(_), None) => bare_key_ids(db, None, &paths, &KEYS)?,
+            };
+            let tested_keys = keys.pop();
+            let calls_keys = keys.pop();
             let inheritance =
                 Inheritance::new(tables, &context.import_targets, &context.raw_imports);
             let (updates, calls) = plan_pass(
                 db, &paths, &context, &inheritance, "CALLS", true, scope_floor,
+                calls_keys.as_deref(),
             )?;
             write_pass(db, &paths, true, &updates)?;
             let (updates, tested) = plan_pass(
                 db, &paths, &context, &inheritance, "TESTED_BY", false, scope_floor,
+                tested_keys.as_deref(),
             )?;
             write_pass(db, &paths, false, &updates)?;
             if !(0..1 << 31).contains(&calls) || !(0..1 << 31).contains(&tested) {
