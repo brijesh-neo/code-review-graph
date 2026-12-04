@@ -1163,6 +1163,22 @@ fn own_method_excluded(
     inheritance.method_of(caller_class, bare_name)
 }
 
+/// Fills `temp.crg_endpoint_rows` with *ids* (a JSON array).
+fn keep_endpoint_rows(db: *mut ffi::sqlite3, ids: &str) -> Result<(), String> {
+    Stmt::prepare(
+        db,
+        "CREATE TEMP TABLE IF NOT EXISTS crg_endpoint_rows (id INTEGER PRIMARY KEY)",
+    )?
+    .run()?;
+    Stmt::prepare(db, "DELETE FROM temp.crg_endpoint_rows")?.run()?;
+    let insert = Stmt::prepare(
+        db,
+        "INSERT INTO temp.crg_endpoint_rows SELECT value FROM json_each(?)",
+    )?;
+    insert.bind_text(1, ids)?;
+    insert.run()
+}
+
 /// One pass's mutations: (endpoint, extra, id), and the resolved count.
 type Plan = (Vec<(String, String, i64)>, i64);
 
@@ -1200,30 +1216,43 @@ fn bare_key_ids_in(
 }
 
 /// The read of [`bare_key_ids`]: the id range is `?1`..`?2`, kind `i` is
-/// bound at `?(i + 3)`. Raw keys are the fixed resolver keys. `+kind` keeps
-/// the kind index out, so each range is read by id.
+/// bound at `?(i + 3)`. A key with no kind matches rows of any kind whose
+/// `extra` holds its text. Keys are fixed resolver keys. Rows may match more
+/// than one key, so each row carries a bit per key. `+kind` keeps the kind
+/// index out, so each range is read by id.
 fn key_ids_sql(keys: &[(&str, &str)]) -> String {
-    let mut which = String::from("CASE");
+    let mut bits = String::new();
     let mut filter = String::new();
-    for (i, (_, raw_key)) in keys.iter().enumerate() {
-        let term = format!("+kind = ?{} AND extra LIKE '%\"{raw_key}\"%'", i + 3);
-        which.push_str(&format!(" WHEN {term} THEN {i}"));
+    for (i, (kind, raw_key)) in keys.iter().enumerate() {
+        let term = if kind.is_empty() {
+            format!("extra LIKE '%{raw_key}%'")
+        } else {
+            format!("+kind = ?{} AND extra LIKE '%\"{raw_key}\"%'", i + 3)
+        };
         if i > 0 {
+            bits.push_str(" | ");
             filter.push_str(" OR ");
         }
+        bits.push_str(&format!("(({term}) << {i})"));
         filter.push_str(&format!("({term})"));
     }
-    format!("SELECT id, {which} END FROM edges WHERE id BETWEEN ?1 AND ?2 AND ({filter})")
+    format!("SELECT id, {bits} FROM edges WHERE id BETWEEN ?1 AND ?2 AND ({filter})")
 }
 
 fn read_key_ids(rows: &Rows, keys: &[(&str, &str)]) -> R<Vec<Vec<i64>>> {
     for (i, (kind, _)) in keys.iter().enumerate() {
-        rows.bind_text((i + 3) as c_int, kind)?;
+        if !kind.is_empty() {
+            rows.bind_text((i + 3) as c_int, kind)?;
+        }
     }
     let mut ids = vec![Vec::new(); keys.len()];
     while rows.step()? {
-        let slot = usize::try_from(rows.int(1)?).map_err(|_| Fail::Back)?;
-        ids.get_mut(slot).ok_or(Fail::Back)?.push(rows.int(0)?);
+        let (id, bits) = (rows.int(0)?, rows.int(1)?);
+        for (slot, list) in ids.iter_mut().enumerate() {
+            if bits >> slot & 1 == 1 {
+                list.push(id);
+            }
+        }
     }
     Ok(ids)
 }
@@ -1589,8 +1618,12 @@ pub fn stage_bare_resolve(
 /// count shifted 32 bits left plus the TESTED_BY count, or -1 having written
 /// nothing.
 #[pyfunction]
-#[pyo3(signature = (codec, scope_floor=None))]
-pub fn stage_bare_resolve_pair(codec: CodecFields, scope_floor: Option<i64>) -> PyResult<i64> {
+#[pyo3(signature = (codec, scope_floor=None, endpoint_rows=false))]
+pub fn stage_bare_resolve_pair(
+    codec: CodecFields,
+    scope_floor: Option<i64>,
+    endpoint_rows: bool,
+) -> PyResult<i64> {
     let paths = paths_from(codec);
     stage(Box::new(move |db| {
         run_job(|| {
@@ -1598,8 +1631,16 @@ pub fn stage_bare_resolve_pair(codec: CodecFields, scope_floor: Option<i64>) -> 
             // the context, while the job's snapshot allows parallel reads. The
             // CALLS pass writes no TESTED_BY row, so the second list is still
             // the one that pass would read.
-            const KEYS: [(&str, &str); 2] =
-                [("CALLS", "bare_call_target"), ("TESTED_BY", "bare_tested_by_source")];
+            // With *endpoint_rows*, the same read also keeps the ids of the
+            // rows of any kind whose `extra` names an endpoint, for
+            // `_collect_endpoint_rows` (an empty kind matches any kind).
+            const KEYS: [(&str, &str); 3] = [
+                ("CALLS", "bare_call_target"),
+                ("TESTED_BY", "bare_tested_by_source"),
+                ("", "endpoint\""),
+            ];
+            let keys_wanted = if endpoint_rows && scope_floor.is_some() { 3 } else { 2 };
+            let wanted = &KEYS[..keys_wanted];
             let plan = match scope_floor {
                 Some(_) => crate::shards::plan(db, "edges")?,
                 None => None,
@@ -1607,7 +1648,7 @@ pub fn stage_bare_resolve_pair(codec: CodecFields, scope_floor: Option<i64>) -> 
             let (context, tables, keys) = std::thread::scope(|scope| {
                 let keys = plan.as_ref().map(|plan| {
                     let paths = &paths;
-                    scope.spawn(move || bare_key_ids_in(plan, paths, &KEYS))
+                    scope.spawn(move || bare_key_ids_in(plan, paths, wanted))
                 });
                 let context = read_context(db, &paths);
                 let keys = match keys {
@@ -1619,8 +1660,9 @@ pub fn stage_bare_resolve_pair(codec: CodecFields, scope_floor: Option<i64>) -> 
             let mut keys = match (scope_floor, keys) {
                 (None, _) => Vec::new(),
                 (Some(_), Some(keys)) => keys?,
-                (Some(_), None) => bare_key_ids(db, None, &paths, &KEYS)?,
+                (Some(_), None) => bare_key_ids(db, None, &paths, wanted)?,
             };
+            let endpoint_ids = if keys_wanted == 3 { keys.pop() } else { None };
             let tested_keys = keys.pop();
             let calls_keys = keys.pop();
             let inheritance =
@@ -1635,6 +1677,9 @@ pub fn stage_bare_resolve_pair(codec: CodecFields, scope_floor: Option<i64>) -> 
                 tested_keys.as_deref(),
             )?;
             write_pass(db, &paths, false, &updates)?;
+            if let Some(ids) = endpoint_ids {
+                keep_endpoint_rows(db, &ids)?;
+            }
             if !(0..1 << 31).contains(&calls) || !(0..1 << 31).contains(&tested) {
                 return Err(Fail::Back);
             }

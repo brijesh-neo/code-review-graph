@@ -4991,17 +4991,26 @@ class GraphStore:
 
             if getattr(crg_fast, "stage_bare_resolve_pair", None) is not None:
                 floor = self._scope_edge_floor if scoped else None
+                # With the certainty capture on, the job's read of the table
+                # also fills temp.crg_endpoint_rows (see _collect_endpoint_rows).
+                endpoint_rows = (
+                    floor is not None
+                    and getattr(self, "_certainty_scope_floor", None) is not None
+                )
+                self._endpoint_rows_prefilled = False
                 try:
                     packed = (
                         self._native_resolver_job("stage_bare_resolve_pair")
                         if floor is None
                         else self._native_resolver_job(
                             "stage_bare_resolve_pair", scope_floor=floor,
+                            endpoint_rows=endpoint_rows,
                         )
                     )
                 finally:
                     self._drop_bare_endpoint_context()
                 if packed >= 0:
+                    self._endpoint_rows_prefilled = endpoint_rows
                     for count, kind, side in (
                         (packed >> 32, "CALLS", "targets"),
                         (packed & 0xFFFFFFFF, "TESTED_BY", "sources"),
@@ -5179,11 +5188,35 @@ class GraphStore:
         ``temp.crg_endpoint_rows`` replaces their full scans. Only for a
         native update with the certainty capture on: rows the passes write
         later are in the capture.
+
+        When the bare pair job already filled the table from its own read of
+        the edges (before its first write), only what changed since is added:
+        rows rewritten since are in the certainty capture, and rows inserted
+        since lie above its floor. The table stays a superset.
         """
         self._endpoint_rows_kept = False
-        if not self._native_sql or getattr(self, "_certainty_scope_floor", None) is None:
+        prefilled = getattr(self, "_endpoint_rows_prefilled", False)
+        self._endpoint_rows_prefilled = False
+        floor = getattr(self, "_certainty_scope_floor", None)
+        if not self._native_sql or floor is None:
             return
         conn = self._conn
+        if prefilled:
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO temp.crg_endpoint_rows "
+                    "SELECT id FROM temp.crg_cert_edge"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO temp.crg_endpoint_rows "
+                    "SELECT id FROM edges WHERE id > ? AND extra LIKE ?",
+                    (floor, '%endpoint"%'),
+                )
+            except sqlite3.Error as exc:
+                logger.debug("Endpoint rows top-up failed, rescanning: %s", exc)
+            else:
+                self._endpoint_rows_kept = True
+                return
         try:
             conn.execute(
                 "CREATE TEMP TABLE IF NOT EXISTS crg_endpoint_rows (id INTEGER PRIMARY KEY)"
@@ -5209,6 +5242,7 @@ class GraphStore:
         """Drop the certainty capture; the next refresh reads every row."""
         self._certainty_scope_floor = None
         self._endpoint_rows_kept = False
+        self._endpoint_rows_prefilled = False
         conn = self._conn
         try:
             for trigger in self._CERTAINTY_TRIGGERS:
