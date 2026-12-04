@@ -94,6 +94,7 @@ def test_services_diagram_links_orders_to_payments(built):
     assert text.startswith("flowchart LR")
     assert '"payments<br/>3 functions and classes"' in text
     assert any("-->" in line and "call" in line for line in text.splitlines())
+    assert text.count(":::service") >= 2
 
 
 def test_users_diagram_counts_entry_points_with_singular_plural(built):
@@ -174,6 +175,9 @@ def test_flow_diagram_draws_the_calls_along_a_flow(built):
     assert text.splitlines()[1] == "flowchart TD"
     assert 'subgraph g1["orders"]' in text and '["payments"]' in text
     assert sum("-->" in line for line in _mermaid_lines(text)) >= 2
+    entry = [line for line in text.splitlines() if line.rstrip().endswith(":::start")]
+    assert len(entry) == 1 and '(["' in entry[0]  # the entry point is a stadium
+    assert ":::fn" in text
 
 
 def test_cli_writes_every_kind_as_mmd(built, tmp_path):
@@ -357,6 +361,18 @@ def test_step_flow_labels_steps_by_docstring_and_draws_decisions_loops_and_exits
     assert "{{" in text and '-.->|"next"|' in text  # the loop and its back edge
     assert ":::stop" in text and ":::done" in text
     assert text.index("Read the settings file") < text.index("Write the settings back")
+
+
+def test_step_flow_gives_each_kind_of_step_a_shape_and_class(steps_repo):
+    """Viewers colour diagrams by class, so every kind of box carries one."""
+    from code_review_graph.step_flow import find_function, step_flow
+
+    repo, store = steps_repo
+    [node] = find_function(store, "run")
+    text = step_flow(store, str(repo), node)
+    assert '{"Check?"}:::check' in text
+    assert any(line.rstrip().endswith("}}:::loop") for line in text.splitlines())
+    assert '[["Read the settings file<br/><small>load</small>"]]:::step' in text
 
 
 def test_cli_steps_needs_one_entry(steps_repo, tmp_path):

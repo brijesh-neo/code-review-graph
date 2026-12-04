@@ -191,7 +191,8 @@ def services_diagram(
     ids = _Ids("s")
     lines = ["flowchart LR"]
     for svc in sorted(keep):
-        lines.append(f'  {ids(svc)}["{_label(svc)}<br/>{sizes[svc]} functions and classes"]')
+        size = f"{sizes[svc]} functions and classes"
+        lines.append(f'  {ids(svc)}("{_label(svc)}<br/>{size}"):::service')
     shown = sorted(
         ((a, b, c) for (a, b), c in links.items() if a in kept and b in kept),
         key=lambda x: (-sum(x[2].values()), x[0], x[1]),
@@ -735,7 +736,11 @@ def flow_diagram(
         lines.append(f'  subgraph g{gi}["{_label(svc)}"]')
         for node in groups[svc]:
             key = (node.kind, node.parent_name or "", node.name)
-            lines.append(f'    {ids(node.qualified_name)}["{_label(_display(key))}"]')
+            text = _label(_display(key))
+            if node is nodes[0]:  # the entry point: a stadium, like the start of a steps diagram
+                lines.append(f'    {ids(node.qualified_name)}(["{text}"]):::start')
+            else:
+                lines.append(f'    {ids(node.qualified_name)}["{text}"]:::fn')
         lines.append("  end")
     qns = sorted({n.qualified_name for n in nodes})
     if qns:
