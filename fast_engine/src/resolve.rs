@@ -1584,10 +1584,11 @@ enum Change {
 /// since, or naming a name a node gained or lost. Whether a row is unbound
 /// turns on nothing else.
 fn captured_unbound_sql(column: &str, floor: u8) -> String {
+    // `+kind` keeps the kind index out, so the new rows are read by id range.
     format!(
         "SELECT u.id, u.endpoint, u.extra FROM (\
          SELECT id, {column} AS endpoint, extra FROM edges \
-         WHERE kind = ?1 AND id > ?{floor} \
+         WHERE +kind = ?1 AND id > ?{floor} \
          UNION SELECT id, {column}, extra FROM edges \
          WHERE kind = ?1 AND id IN (SELECT id FROM temp.crg_cert_edge) \
          UNION SELECT id, {column}, extra FROM edges \
@@ -1961,11 +1962,13 @@ fn plan_unbound(db: *mut ffi::sqlite3, paths: &Paths, scope: Option<i64>) -> R<V
                 "SELECT e.id, e.{column} AS endpoint, e.extra FROM edges e \
                  WHERE e.kind = ? AND e.extra LIKE ?"
             ),
-            // Rows the inherited pass rewrote are in the capture.
+            // Rows the inherited pass rewrote are in the capture. One id
+            // list, looked up by id: an OR with the range scans the kind.
             Some(_) => format!(
                 "SELECT e.id, e.{column} AS endpoint, e.extra FROM edges e \
-                 WHERE e.kind = ?1 AND e.extra LIKE ?2 AND (e.id IN ({ENDPOINT_ROWS}) \
-                 OR e.id > ?3 OR e.id IN (SELECT id FROM temp.crg_cert_edge)) ORDER BY e.id"
+                 WHERE e.id IN ({ENDPOINT_ROWS} UNION SELECT id FROM temp.crg_cert_edge \
+                 UNION SELECT id FROM edges WHERE id > ?3) \
+                 AND e.kind = ?1 AND e.extra LIKE ?2 ORDER BY e.id"
             ),
         };
         let rows = Rows::new(db, &claimed_sql, paths)?;

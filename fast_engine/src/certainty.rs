@@ -330,7 +330,9 @@ pub(crate) fn plan(
     // Only the rows the certainty capture says can change, in id order.
     if scope_floor.is_some() {
         sql = format!(
-            "SELECT * FROM ({sql} AND id > ?1 \
+            "SELECT * FROM (SELECT id, kind, source_qualified, target_qualified, extra, \
+             confidence_tier, target_resolution, confidence FROM edges \
+             WHERE +kind IN ('CALLS', 'REFERENCES', 'TESTED_BY') AND id > ?1 \
              UNION SELECT id, kind, source_qualified, target_qualified, extra, confidence_tier, \
              target_resolution, confidence FROM edges \
              WHERE id IN (SELECT id FROM temp.crg_cert_edge) \

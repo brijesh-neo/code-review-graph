@@ -5393,7 +5393,8 @@ class GraphStore:
         conn.execute(
             "INSERT INTO temp.crg_change_log SELECT 'e', 1, id, kind, "
             "source_qualified, target_qualified, file_path, extra, NULL, NULL "
-            f"FROM main.edges WHERE id > ? AND kind IN {shape}",
+            # `+kind` keeps the kind index out: the new rows are read by id.
+            f"FROM main.edges WHERE id > ? AND +kind IN {shape}",
             (self._capture_edge_floor,),
         )
         # Rows that left and came back unchanged (a reparsed file) cancel out.
