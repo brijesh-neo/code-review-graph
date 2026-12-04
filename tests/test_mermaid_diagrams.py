@@ -522,3 +522,25 @@ def test_js_ast_translates_statements_the_diagrams_walk():
     assert {"go", "stop", "step", "risky", "recover", "close", "again", "more"} <= calls
     assert "hidden" not in calls  # callbacks stay closed, as Python lambdas do
 
+
+
+def test_file_description_skips_a_licence_header_of_several_lines():
+    from code_review_graph.change_story import _purpose
+
+    header = (
+        b"/*\n"
+        b" * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one\n"
+        b" * or more contributor license agreements. Licensed under the Elastic License\n"
+        b" * 2.0.\n"
+        b" */\n\n"
+    )
+    assert _purpose("a.ts", header + b"import x from 'y';\n") == ""
+    assert _purpose(
+        "a.ts", header + b"// Reads the crash rates of each release.\nimport x from 'y';\n"
+    ) == "Reads the crash rates of each release"
+    assert _purpose("b.ts", b"/** Parses the settings file. */\nexport {};\n") == (
+        "Parses the settings file"
+    )
+    go = b"// SPDX-License-Identifier: MIT\n\n// Package cache keeps rows.\n"
+    assert _purpose("c.go", go) == "Package cache keeps rows"
+    assert _purpose("d.ts", b"/**\n * Loads users.\n * @module users\n */\n") == "Loads users"

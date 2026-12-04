@@ -124,6 +124,12 @@ def _sentence(text: str) -> str:
     return text if len(text) <= _DOC_LEN else text[: _DOC_LEN - 3].rstrip() + "..."
 
 
+#: Words that mark a comment block as a licence header rather than a description.
+_LICENSE = re.compile(
+    r"(?i)(copyright|spdx-license|licensed (to|under)|all rights reserved|free software)"
+)
+
+
 def _purpose(rel: str, source: Optional[bytes]) -> str:
     """The first sentence of the file's module docstring or leading comment."""
     if not source:
@@ -135,20 +141,32 @@ def _purpose(rel: str, source: Optional[bytes]) -> str:
         except (SyntaxError, ValueError):
             doc = None
         return _sentence(doc) if doc else ""
-    lines: list[str] = []
+    # The leading comments, split into blocks at blank lines and at "*/".
+    blocks: list[list[str]] = [[]]
     for raw in text.splitlines()[:40]:
         line = raw.strip()
-        if not lines and (not line or line.startswith("#!")):
+        if not line or line.startswith("#!"):
+            if blocks[-1]:
+                blocks.append([])
             continue
         found = re.match(r"^(//!|///|//|#|/\*\*?|\*/?|--)\s?(.*)$", line)
         if not found:
             break
-        body = found.group(2).strip().rstrip("*/").strip()
-        if body and not re.match(r"(?i)(copyright|spdx|license|@)", body):
-            lines.append(body)
-        elif lines:
-            break
-    return _sentence(" ".join(lines)) if lines else ""
+        blocks[-1].append(found.group(2).strip().rstrip("*/").strip())
+        if line.endswith("*/"):
+            blocks.append([])
+    for block in blocks:
+        if any(_LICENSE.search(body) for body in block):
+            continue  # a licence header, however many lines it runs to
+        lines: list[str] = []
+        for body in block:
+            if body.startswith("@"):
+                break
+            if body:
+                lines.append(body)
+        if lines:
+            return _sentence(" ".join(lines))
+    return ""
 
 
 def _slug(text: str) -> str:
