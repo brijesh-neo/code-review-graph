@@ -343,8 +343,8 @@ class _Flow:
                 if stage is not None:
                     return stage
         nid = self._id()
-        self._line(indent, f'{nid}["{_label(self._label_of(shown))}<br/>'
-                           f'<small>{_label(shown.name)}</small>"]')
+        self._line(indent, f'{nid}[["{_label(self._label_of(shown))}<br/>'
+                           f'<small>{_label(shown.name)}</small>"]]:::step')
         self._join(ends, nid, indent)
         return [(nid, "")]
 
@@ -417,7 +417,7 @@ class _Flow:
         ends = self._calls_except(fn, st.test, asked, ends, level, indent)
         mark = self._mark()
         did = self._id()
-        self._line(indent, f'{did}{{"{_label(question)}"}}')
+        self._line(indent, f'{did}{{"{_label(question)}"}}:::check')
         self._join(ends, did, indent)
         yes, no = ("no", "yes") if negated else ("yes", "no")
         drawn = self.count
@@ -452,7 +452,7 @@ class _Flow:
             ends = self._calls(fn, st.iter, ends, level, indent)
         mark = self._mark()
         lid = self._id()
-        self._line(indent, f'{lid}{{{{"{_label(_short(text))}"}}}}')
+        self._line(indent, f'{lid}{{{{"{_label(_short(text))}"}}}}:::loop')
         self._join(ends, lid, indent)
         drawn = self.count
         body = self.walk(fn, st.body, [(lid, "")], level, indent, entry)
