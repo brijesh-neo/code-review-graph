@@ -2042,10 +2042,13 @@ class GraphStore:
                 (key_pattern,),
             ).fetchall()
         else:
+            # One id list, so the rows are looked up by id: an OR of the
+            # list and the range makes SQLite scan the whole table.
             key_rows = conn.execute(
                 "SELECT id, kind, source_qualified, target_qualified, extra FROM edges "
-                "WHERE (id IN (SELECT id FROM temp.crg_endpoint_rows "
-                "UNION SELECT id FROM temp.crg_cert_edge) OR id > ?) "
+                "WHERE id IN (SELECT id FROM temp.crg_endpoint_rows "
+                "UNION SELECT id FROM temp.crg_cert_edge "
+                "UNION SELECT id FROM edges WHERE id > ?) "
                 "AND extra LIKE ? ORDER BY id",
                 (scope_floor, key_pattern),
             ).fetchall()
