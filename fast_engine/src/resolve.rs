@@ -332,8 +332,16 @@ pub struct Context {
     raw_imports: HashMap<String, HashMap<String, String>>,
 }
 
-impl Context {
-    pub fn build(db: *mut ffi::sqlite3, paths: &Paths) -> R<Context> {
+/// The node rows [`Context`] works from.
+pub struct NodeTables {
+    node_lookup: HashMap<String, Vec<(String, String)>>,
+    parent_lookup: HashMap<String, Option<String>>,
+    ruby_nodes: HashSet<String>,
+    language_lookup: HashMap<String, String>,
+}
+
+impl NodeTables {
+    pub fn read(db: *mut ffi::sqlite3, paths: &Paths) -> R<NodeTables> {
         let mut node_lookup: HashMap<String, Vec<(String, String)>> = HashMap::default();
         let mut parent_lookup = HashMap::default();
         let mut ruby_nodes = HashSet::default();
@@ -360,8 +368,15 @@ impl Context {
             }
             parent_lookup.insert(qualified, parent);
         }
-        let (import_targets, ambiguous_imports, raw_imports) = import_evidence(db, paths)?;
-        Ok(Context {
+        Ok(NodeTables { node_lookup, parent_lookup, ruby_nodes, language_lookup })
+    }
+}
+
+impl Context {
+    fn new(nodes: NodeTables, evidence: Evidence) -> Context {
+        let NodeTables { node_lookup, parent_lookup, ruby_nodes, language_lookup } = nodes;
+        let (import_targets, ambiguous_imports, raw_imports) = evidence;
+        Context {
             node_lookup,
             parent_lookup,
             import_targets,
@@ -369,7 +384,7 @@ impl Context {
             ruby_nodes,
             language_lookup,
             raw_imports,
-        })
+        }
     }
 
     /// `parent_lookup.get(q)`, None for a missing key and for NULL alike.
@@ -383,6 +398,39 @@ type Evidence = (
     HashMap<String, HashSet<String>>,
     HashMap<String, HashMap<String, String>>,
 );
+
+/// The node tables (when *nodes*), the import evidence and the inheritance
+/// tables. The three reads are independent; when another connection reads
+/// what *db* reads (`shards::snapshot_file`), the last two run on their own
+/// threads and connections while *db* reads the nodes.
+fn read_evidence(
+    db: *mut ffi::sqlite3,
+    paths: &Paths,
+    nodes: bool,
+) -> R<(Option<NodeTables>, Evidence, InheritanceTables)> {
+    let Some(file) = crate::shards::snapshot_file(db) else {
+        let node_tables = if nodes { Some(NodeTables::read(db, paths)?) } else { None };
+        return Ok((node_tables, import_evidence(db, paths)?, InheritanceTables::read(db, paths)?));
+    };
+    let file = file.as_c_str();
+    std::thread::scope(|scope| {
+        let evidence = scope
+            .spawn(move || crate::shards::on_own_conn(file, |conn| import_evidence(conn, paths)));
+        let tables = scope.spawn(move || {
+            crate::shards::on_own_conn(file, |conn| InheritanceTables::read(conn, paths))
+        });
+        let node_tables = if nodes { Some(NodeTables::read(db, paths)) } else { None };
+        let evidence = evidence.join().unwrap_or(Err(Fail::Back));
+        let tables = tables.join().unwrap_or(Err(Fail::Back));
+        Ok((node_tables.transpose()?, evidence?, tables?))
+    })
+}
+
+/// [`Context`] and the [`InheritanceTables`] beside it.
+fn read_context(db: *mut ffi::sqlite3, paths: &Paths) -> R<(Context, InheritanceTables)> {
+    let (nodes, evidence, tables) = read_evidence(db, paths, true)?;
+    Ok((Context::new(nodes.ok_or(Fail::Back)?, evidence), tables))
+}
 
 /// `GraphStore._import_evidence`.
 fn import_evidence(db: *mut ffi::sqlite3, paths: &Paths) -> R<Evidence> {
@@ -597,13 +645,20 @@ pub struct Inheritance<'c> {
     inherited: RefCell<HashMap<(String, String), Option<String>>>,
 }
 
-impl<'c> Inheritance<'c> {
-    pub fn build(
-        db: *mut ffi::sqlite3,
-        paths: &Paths,
-        imports: &'c HashMap<String, HashSet<String>>,
-        raw_imports: &'c HashMap<String, HashMap<String, String>>,
-    ) -> R<Inheritance<'c>> {
+/// The class, method and INHERITS rows [`Inheritance`] works from.
+pub struct InheritanceTables {
+    classes: HashMap<String, ClassInfo>,
+    by_name: HashMap<String, Vec<String>>,
+    java_fqcn: HashMap<String, Option<String>>,
+    java_package: HashMap<String, String>,
+    php_namespaces: HashMap<String, HashSet<String>>,
+    php_fqn: HashMap<String, Option<String>>,
+    methods: HashMap<(String, String), String>,
+    raw_parents: HashMap<String, Vec<(String, Dict)>>,
+}
+
+impl InheritanceTables {
+    pub fn read(db: *mut ffi::sqlite3, paths: &Paths) -> R<InheritanceTables> {
         let mut classes: HashMap<String, ClassInfo> = HashMap::default();
         // Insertion order of `_classes`, for the PHP pass below.
         let mut class_order: Vec<String> = Vec::new();
@@ -711,7 +766,36 @@ impl<'c> Inheritance<'c> {
         }
         drop(rows);
 
-        Ok(Inheritance {
+        Ok(InheritanceTables {
+            classes,
+            by_name,
+            java_fqcn,
+            java_package,
+            php_namespaces,
+            php_fqn,
+            methods,
+            raw_parents,
+        })
+    }
+}
+
+impl<'c> Inheritance<'c> {
+    pub fn new(
+        tables: InheritanceTables,
+        imports: &'c HashMap<String, HashSet<String>>,
+        raw_imports: &'c HashMap<String, HashMap<String, String>>,
+    ) -> Inheritance<'c> {
+        let InheritanceTables {
+            classes,
+            by_name,
+            java_fqcn,
+            java_package,
+            php_namespaces,
+            php_fqn,
+            methods,
+            raw_parents,
+        } = tables;
+        Inheritance {
             imports,
             raw_imports,
             classes,
@@ -724,7 +808,7 @@ impl<'c> Inheritance<'c> {
             raw_parents,
             parents: RefCell::new(HashMap::default()),
             inherited: RefCell::new(HashMap::default()),
-        })
+        }
     }
 
     pub fn is_class(&self, qualified: &str) -> bool {
@@ -1079,8 +1163,116 @@ fn own_method_excluded(
     inheritance.method_of(caller_class, bare_name)
 }
 
+/// Fills `temp.crg_endpoint_rows` with *ids* (a JSON array).
+fn keep_endpoint_rows(db: *mut ffi::sqlite3, ids: &str) -> Result<(), String> {
+    Stmt::prepare(
+        db,
+        "CREATE TEMP TABLE IF NOT EXISTS crg_endpoint_rows (id INTEGER PRIMARY KEY)",
+    )?
+    .run()?;
+    Stmt::prepare(db, "DELETE FROM temp.crg_endpoint_rows")?.run()?;
+    let insert = Stmt::prepare(
+        db,
+        "INSERT INTO temp.crg_endpoint_rows SELECT value FROM json_each(?)",
+    )?;
+    insert.bind_text(1, ids)?;
+    insert.run()
+}
+
 /// One pass's mutations: (endpoint, extra, id), and the resolved count.
 type Plan = (Vec<(String, String, i64)>, i64);
+
+/// For each (kind, raw key), the ids of the rows of that kind whose `extra`
+/// names the key, as a JSON array: the one part of the scoped pass's filter
+/// no index answers. One read of the table, in the id ranges of *plan* on
+/// parallel connections, or on *db* when there is no plan.
+fn bare_key_ids(
+    db: *mut ffi::sqlite3,
+    plan: Option<&crate::shards::Plan>,
+    paths: &Paths,
+    keys: &[(&str, &str)],
+) -> R<Vec<String>> {
+    match plan {
+        Some(plan) => bare_key_ids_in(plan, paths, keys),
+        None => {
+            let rows = Rows::new(db, &key_ids_sql(keys), paths)?;
+            rows.bind_int(1, i64::MIN)?;
+            rows.bind_int(2, i64::MAX)?;
+            Ok(key_ids_json(&[read_key_ids(&rows, keys)?], keys.len()))
+        }
+    }
+}
+
+/// [`bare_key_ids`] in the id ranges of *plan*.
+fn bare_key_ids_in(
+    plan: &crate::shards::Plan,
+    paths: &Paths,
+    keys: &[(&str, &str)],
+) -> R<Vec<String>> {
+    let parts = crate::shards::scan(plan, &key_ids_sql(keys), paths, |rows| {
+        read_key_ids(rows, keys)
+    })?;
+    Ok(key_ids_json(&parts, keys.len()))
+}
+
+/// The read of [`bare_key_ids`]: the id range is `?1`..`?2`, kind `i` is
+/// bound at `?(i + 3)`. A key with no kind matches rows of any kind whose
+/// `extra` holds its text. Keys are fixed resolver keys. Rows may match more
+/// than one key, so each row carries a bit per key. `+kind` keeps the kind
+/// index out, so each range is read by id.
+fn key_ids_sql(keys: &[(&str, &str)]) -> String {
+    let mut bits = String::new();
+    let mut filter = String::new();
+    for (i, (kind, raw_key)) in keys.iter().enumerate() {
+        let term = if kind.is_empty() {
+            format!("extra LIKE '%{raw_key}%'")
+        } else {
+            format!("+kind = ?{} AND extra LIKE '%\"{raw_key}\"%'", i + 3)
+        };
+        if i > 0 {
+            bits.push_str(" | ");
+            filter.push_str(" OR ");
+        }
+        bits.push_str(&format!("(({term}) << {i})"));
+        filter.push_str(&format!("({term})"));
+    }
+    format!("SELECT id, {bits} FROM edges WHERE id BETWEEN ?1 AND ?2 AND ({filter})")
+}
+
+fn read_key_ids(rows: &Rows, keys: &[(&str, &str)]) -> R<Vec<Vec<i64>>> {
+    for (i, (kind, _)) in keys.iter().enumerate() {
+        if !kind.is_empty() {
+            rows.bind_text((i + 3) as c_int, kind)?;
+        }
+    }
+    let mut ids = vec![Vec::new(); keys.len()];
+    while rows.step()? {
+        let (id, bits) = (rows.int(0)?, rows.int(1)?);
+        for (slot, list) in ids.iter_mut().enumerate() {
+            if bits >> slot & 1 == 1 {
+                list.push(id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Each key's ids, from the parts in range order, as a JSON array.
+fn key_ids_json(parts: &[Vec<Vec<i64>>], count: usize) -> Vec<String> {
+    (0..count)
+        .map(|slot| {
+            let mut json = String::from("[");
+            for id in parts.iter().flat_map(|part| &part[slot]) {
+                if json.len() > 1 {
+                    json.push(',');
+                }
+                json.push_str(&id.to_string());
+            }
+            json.push(']');
+            json
+        })
+        .collect()
+}
 
 fn plan_pass(
     db: *mut ffi::sqlite3,
@@ -1090,6 +1282,7 @@ fn plan_pass(
     kind: &str,
     target_endpoint: bool,
     scope_floor: Option<i64>,
+    key_ids: Option<&str>,
 ) -> R<Plan> {
     let (raw_key, base_sql, endpoint_index, caller_index): (&str, &str, c_int, c_int) =
         if target_endpoint {
@@ -1112,16 +1305,31 @@ fn plan_pass(
             )
         };
     // `_resolve_bare_endpoints(scoped=True)`: only the edges the last change
-    // capture can have moved; the rest are already at the answer.
+    // capture can have moved; the rest are already at the answer. The rows
+    // are looked up by id in a superset of that filter, which then applies
+    // as written: as an OR of its parts it would walk every row of the kind.
     let mut sql = base_sql.to_string();
+    let mut found_keys = String::new();
     if scope_floor.is_some() {
         let (endpoint_column, caller_column) = if target_endpoint {
             ("target_qualified", "source_qualified")
         } else {
             ("source_qualified", "target_qualified")
         };
+        if key_ids.is_none() {
+            let plan = crate::shards::plan(db, "edges")?;
+            found_keys = bare_key_ids(db, plan.as_ref(), paths, &[(kind, raw_key)])?
+                .pop()
+                .ok_or(Fail::Back)?;
+        }
         sql.push_str(&format!(
-            " AND (id > ? \
+            " AND id IN (SELECT id FROM edges WHERE id > ?2 \
+             UNION SELECT id FROM temp.crg_dirty_edge \
+             UNION SELECT id FROM edges WHERE file_path IN (SELECT path FROM temp.crg_dirty_file) \
+             UNION SELECT id FROM edges WHERE {endpoint_column} IN (SELECT name FROM temp.crg_dirty_name) \
+             UNION SELECT id FROM edges WHERE {caller_column} IN (SELECT qn FROM temp.crg_dirty_qn) \
+             UNION SELECT value FROM json_each(?3)) \
+             AND (id > ?2 \
              OR id IN (SELECT id FROM temp.crg_dirty_edge) \
              OR file_path IN (SELECT path FROM temp.crg_dirty_file) \
              OR {endpoint_column} IN (SELECT name FROM temp.crg_dirty_name) \
@@ -1135,6 +1343,7 @@ fn plan_pass(
     rows.bind_text(1, kind)?;
     if let Some(floor) = scope_floor {
         rows.bind_int(2, floor)?;
+        rows.bind_text(3, key_ids.unwrap_or(&found_keys))?;
     }
     let empty_set: HashSet<String> = HashSet::default();
     let mut updates = Vec::new();
@@ -1389,13 +1598,12 @@ pub fn stage_bare_resolve(
     let paths = paths_from(codec);
     stage(Box::new(move |db| {
         run_job(|| {
-            let context = Context::build(db, &paths)?;
-            let inheritance = Inheritance::build(
-                db, &paths, &context.import_targets, &context.raw_imports,
-            )?;
+            let (context, tables) = read_context(db, &paths)?;
+            let inheritance =
+                Inheritance::new(tables, &context.import_targets, &context.raw_imports);
             let (updates, resolved) =
                 plan_pass(
-                    db, &paths, &context, &inheritance, &kind, target_endpoint, scope_floor,
+                    db, &paths, &context, &inheritance, &kind, target_endpoint, scope_floor, None,
                 )?;
             write_pass(db, &paths, target_endpoint, &updates)?;
             Ok(resolved)
@@ -1410,23 +1618,68 @@ pub fn stage_bare_resolve(
 /// count shifted 32 bits left plus the TESTED_BY count, or -1 having written
 /// nothing.
 #[pyfunction]
-#[pyo3(signature = (codec, scope_floor=None))]
-pub fn stage_bare_resolve_pair(codec: CodecFields, scope_floor: Option<i64>) -> PyResult<i64> {
+#[pyo3(signature = (codec, scope_floor=None, endpoint_rows=false))]
+pub fn stage_bare_resolve_pair(
+    codec: CodecFields,
+    scope_floor: Option<i64>,
+    endpoint_rows: bool,
+) -> PyResult<i64> {
     let paths = paths_from(codec);
     stage(Box::new(move |db| {
         run_job(|| {
-            let context = Context::build(db, &paths)?;
-            let inheritance = Inheritance::build(
-                db, &paths, &context.import_targets, &context.raw_imports,
-            )?;
+            // Both passes' keyed rows, read before the first write, beside
+            // the context, while the job's snapshot allows parallel reads. The
+            // CALLS pass writes no TESTED_BY row, so the second list is still
+            // the one that pass would read.
+            // With *endpoint_rows*, the same read also keeps the ids of the
+            // rows of any kind whose `extra` names an endpoint, for
+            // `_collect_endpoint_rows` (an empty kind matches any kind).
+            const KEYS: [(&str, &str); 3] = [
+                ("CALLS", "bare_call_target"),
+                ("TESTED_BY", "bare_tested_by_source"),
+                ("", "endpoint\""),
+            ];
+            let keys_wanted = if endpoint_rows && scope_floor.is_some() { 3 } else { 2 };
+            let wanted = &KEYS[..keys_wanted];
+            let plan = match scope_floor {
+                Some(_) => crate::shards::plan(db, "edges")?,
+                None => None,
+            };
+            let (context, tables, keys) = std::thread::scope(|scope| {
+                let keys = plan.as_ref().map(|plan| {
+                    let paths = &paths;
+                    scope.spawn(move || bare_key_ids_in(plan, paths, wanted))
+                });
+                let context = read_context(db, &paths);
+                let keys = match keys {
+                    Some(handle) => Some(handle.join().unwrap_or(Err(Fail::Back))),
+                    None => None,
+                };
+                context.map(|(context, tables)| (context, tables, keys))
+            })?;
+            let mut keys = match (scope_floor, keys) {
+                (None, _) => Vec::new(),
+                (Some(_), Some(keys)) => keys?,
+                (Some(_), None) => bare_key_ids(db, None, &paths, wanted)?,
+            };
+            let endpoint_ids = if keys_wanted == 3 { keys.pop() } else { None };
+            let tested_keys = keys.pop();
+            let calls_keys = keys.pop();
+            let inheritance =
+                Inheritance::new(tables, &context.import_targets, &context.raw_imports);
             let (updates, calls) = plan_pass(
                 db, &paths, &context, &inheritance, "CALLS", true, scope_floor,
+                calls_keys.as_deref(),
             )?;
             write_pass(db, &paths, true, &updates)?;
             let (updates, tested) = plan_pass(
                 db, &paths, &context, &inheritance, "TESTED_BY", false, scope_floor,
+                tested_keys.as_deref(),
             )?;
             write_pass(db, &paths, false, &updates)?;
+            if let Some(ids) = endpoint_ids {
+                keep_endpoint_rows(db, &ids)?;
+            }
             if !(0..1 << 31).contains(&calls) || !(0..1 << 31).contains(&tested) {
                 return Err(Fail::Back);
             }
@@ -1502,10 +1755,11 @@ enum Change {
 /// since, or naming a name a node gained or lost. Whether a row is unbound
 /// turns on nothing else.
 fn captured_unbound_sql(column: &str, floor: u8) -> String {
+    // `+kind` keeps the kind index out, so the new rows are read by id range.
     format!(
         "SELECT u.id, u.endpoint, u.extra FROM (\
          SELECT id, {column} AS endpoint, extra FROM edges \
-         WHERE kind = ?1 AND id > ?{floor} \
+         WHERE +kind = ?1 AND id > ?{floor} \
          UNION SELECT id, {column}, extra FROM edges \
          WHERE kind = ?1 AND id IN (SELECT id FROM temp.crg_cert_edge) \
          UNION SELECT id, {column}, extra FROM edges \
@@ -1623,8 +1877,8 @@ fn finish_inherited(
     if work.is_empty() {
         return Ok(Vec::new());
     }
-    let (imports, _, raw_imports) = import_evidence(db, paths)?;
-    let inheritance = Inheritance::build(db, paths, &imports, &raw_imports)?;
+    let (_, (imports, _, raw_imports), tables) = read_evidence(db, paths, false)?;
+    let inheritance = Inheritance::new(tables, &imports, &raw_imports);
     let mut moves = Vec::new();
     let mut reverts = Vec::new();
     for w in work {
@@ -1879,11 +2133,13 @@ fn plan_unbound(db: *mut ffi::sqlite3, paths: &Paths, scope: Option<i64>) -> R<V
                 "SELECT e.id, e.{column} AS endpoint, e.extra FROM edges e \
                  WHERE e.kind = ? AND e.extra LIKE ?"
             ),
-            // Rows the inherited pass rewrote are in the capture.
+            // Rows the inherited pass rewrote are in the capture. One id
+            // list, looked up by id: an OR with the range scans the kind.
             Some(_) => format!(
                 "SELECT e.id, e.{column} AS endpoint, e.extra FROM edges e \
-                 WHERE e.kind = ?1 AND e.extra LIKE ?2 AND (e.id IN ({ENDPOINT_ROWS}) \
-                 OR e.id > ?3 OR e.id IN (SELECT id FROM temp.crg_cert_edge)) ORDER BY e.id"
+                 WHERE e.id IN ({ENDPOINT_ROWS} UNION SELECT id FROM temp.crg_cert_edge \
+                 UNION SELECT id FROM edges WHERE id > ?3) \
+                 AND e.kind = ?1 AND e.extra LIKE ?2 ORDER BY e.id"
             ),
         };
         let rows = Rows::new(db, &claimed_sql, paths)?;

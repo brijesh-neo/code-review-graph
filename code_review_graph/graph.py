@@ -2042,10 +2042,13 @@ class GraphStore:
                 (key_pattern,),
             ).fetchall()
         else:
+            # One id list, so the rows are looked up by id: an OR of the
+            # list and the range makes SQLite scan the whole table.
             key_rows = conn.execute(
                 "SELECT id, kind, source_qualified, target_qualified, extra FROM edges "
-                "WHERE (id IN (SELECT id FROM temp.crg_endpoint_rows "
-                "UNION SELECT id FROM temp.crg_cert_edge) OR id > ?) "
+                "WHERE id IN (SELECT id FROM temp.crg_endpoint_rows "
+                "UNION SELECT id FROM temp.crg_cert_edge "
+                "UNION SELECT id FROM edges WHERE id > ?) "
                 "AND extra LIKE ? ORDER BY id",
                 (scope_floor, key_pattern),
             ).fetchall()
@@ -4988,17 +4991,26 @@ class GraphStore:
 
             if getattr(crg_fast, "stage_bare_resolve_pair", None) is not None:
                 floor = self._scope_edge_floor if scoped else None
+                # With the certainty capture on, the job's read of the table
+                # also fills temp.crg_endpoint_rows (see _collect_endpoint_rows).
+                endpoint_rows = (
+                    floor is not None
+                    and getattr(self, "_certainty_scope_floor", None) is not None
+                )
+                self._endpoint_rows_prefilled = False
                 try:
                     packed = (
                         self._native_resolver_job("stage_bare_resolve_pair")
                         if floor is None
                         else self._native_resolver_job(
                             "stage_bare_resolve_pair", scope_floor=floor,
+                            endpoint_rows=endpoint_rows,
                         )
                     )
                 finally:
                     self._drop_bare_endpoint_context()
                 if packed >= 0:
+                    self._endpoint_rows_prefilled = endpoint_rows
                     for count, kind, side in (
                         (packed >> 32, "CALLS", "targets"),
                         (packed & 0xFFFFFFFF, "TESTED_BY", "sources"),
@@ -5176,11 +5188,35 @@ class GraphStore:
         ``temp.crg_endpoint_rows`` replaces their full scans. Only for a
         native update with the certainty capture on: rows the passes write
         later are in the capture.
+
+        When the bare pair job already filled the table from its own read of
+        the edges (before its first write), only what changed since is added:
+        rows rewritten since are in the certainty capture, and rows inserted
+        since lie above its floor. The table stays a superset.
         """
         self._endpoint_rows_kept = False
-        if not self._native_sql or getattr(self, "_certainty_scope_floor", None) is None:
+        prefilled = getattr(self, "_endpoint_rows_prefilled", False)
+        self._endpoint_rows_prefilled = False
+        floor = getattr(self, "_certainty_scope_floor", None)
+        if not self._native_sql or floor is None:
             return
         conn = self._conn
+        if prefilled:
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO temp.crg_endpoint_rows "
+                    "SELECT id FROM temp.crg_cert_edge"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO temp.crg_endpoint_rows "
+                    "SELECT id FROM edges WHERE id > ? AND extra LIKE ?",
+                    (floor, '%endpoint"%'),
+                )
+            except sqlite3.Error as exc:
+                logger.debug("Endpoint rows top-up failed, rescanning: %s", exc)
+            else:
+                self._endpoint_rows_kept = True
+                return
         try:
             conn.execute(
                 "CREATE TEMP TABLE IF NOT EXISTS crg_endpoint_rows (id INTEGER PRIMARY KEY)"
@@ -5206,6 +5242,7 @@ class GraphStore:
         """Drop the certainty capture; the next refresh reads every row."""
         self._certainty_scope_floor = None
         self._endpoint_rows_kept = False
+        self._endpoint_rows_prefilled = False
         conn = self._conn
         try:
             for trigger in self._CERTAINTY_TRIGGERS:
@@ -5390,7 +5427,8 @@ class GraphStore:
         conn.execute(
             "INSERT INTO temp.crg_change_log SELECT 'e', 1, id, kind, "
             "source_qualified, target_qualified, file_path, extra, NULL, NULL "
-            f"FROM main.edges WHERE id > ? AND kind IN {shape}",
+            # `+kind` keeps the kind index out: the new rows are read by id.
+            f"FROM main.edges WHERE id > ? AND +kind IN {shape}",
             (self._capture_edge_floor,),
         )
         # Rows that left and came back unchanged (a reparsed file) cancel out.
@@ -6065,7 +6103,14 @@ class GraphStore:
         try:
             token = stage_job(*args, fields, **kwargs)
             try:
-                row = self._conn.execute("SELECT crg_run(?)", (token,)).fetchone()
+                # The transaction is fresh, so the job may split whole-table
+                # reads across read-only connections (an older crg_fast
+                # takes the token alone).
+                if getattr(crg_fast, "RUN_FRESH", 0):
+                    sql, params = "SELECT crg_run(?, 1)", (token,)
+                else:
+                    sql, params = "SELECT crg_run(?)", (token,)
+                row = self._conn.execute(sql, params).fetchone()
             except BaseException:
                 crg_fast.discard_job(token)
                 raise
@@ -6102,13 +6147,26 @@ class GraphStore:
         memo = getattr(self, "_all_files_memo", None)
         if memo is not None and memo[0] == key:
             return list(memo[1])
+        # Each table's distinct paths come from seeking its file_path index
+        # once per path (a skip scan), not from reading every row; a node
+        # path counts when any node in it is not virtual.
         rows = conn.execute(
-            "SELECT file_path FROM nodes "
-            "WHERE extra IS NULL "
+            "WITH RECURSIVE "
+            "node_paths(p) AS ("
+            "SELECT min(file_path) FROM nodes UNION ALL "
+            "SELECT (SELECT min(file_path) FROM nodes WHERE file_path > p) "
+            "FROM node_paths WHERE p IS NOT NULL), "
+            "edge_paths(p) AS ("
+            "SELECT min(file_path) FROM edges UNION ALL "
+            "SELECT (SELECT min(file_path) FROM edges WHERE file_path > p) "
+            "FROM edge_paths WHERE p IS NOT NULL) "
+            "SELECT p AS file_path FROM node_paths WHERE p IS NOT NULL AND EXISTS ("
+            "SELECT 1 FROM nodes WHERE file_path = p AND ("
+            "extra IS NULL "
             "OR json_valid(extra) = 0 "
-            "OR COALESCE(json_extract(extra, '$.virtual'), 0) != 1 "
+            "OR COALESCE(json_extract(extra, '$.virtual'), 0) != 1)) "
             "UNION "
-            "SELECT file_path FROM edges "
+            "SELECT p FROM edge_paths WHERE p IS NOT NULL "
             "ORDER BY file_path"
         ).fetchall()
         # Sorted again after restoring: stored ``./`` paths order apart from

@@ -52,17 +52,21 @@ unsafe extern "C" fn crg_run(
     argv: *mut *mut ffi::sqlite3_value,
 ) {
     unsafe {
-        if argc != 1 {
-            ffi::sqlite3_result_error(ctx, c"crg_run takes one token".as_ptr(), -1);
+        if argc != 1 && argc != 2 {
+            ffi::sqlite3_result_error(ctx, c"crg_run takes a token and a flag".as_ptr(), -1);
             return;
         }
         let token = ffi::sqlite3_value_int64(*argv);
+        // A second argument of 1: the caller has just begun an IMMEDIATE
+        // transaction and written nothing in it (see `crate::shards`).
+        let fresh = argc == 2 && ffi::sqlite3_value_int64(*argv.add(1)) == 1;
         let job = JOBS.lock().unwrap().as_mut().and_then(|jobs| jobs.remove(&token));
         let Some(job) = job else {
             ffi::sqlite3_result_error(ctx, c"crg_run: no such job".as_ptr(), -1);
             return;
         };
         let db = ffi::sqlite3_context_db_handle(ctx);
+        let _snapshot = crate::shards::Fresh::enter(db, fresh);
         match job(db) {
             Ok(value) => ffi::sqlite3_result_int64(ctx, value),
             Err(message) => {
@@ -96,7 +100,7 @@ pub unsafe extern "C" fn sqlite3_crgfast_init(
         let rc = ffi::sqlite3_create_function_v2(
             db,
             c"crg_run".as_ptr(),
-            1,
+            -1,
             ffi::SQLITE_UTF8,
             std::ptr::null_mut::<c_void>(),
             Some(crg_run),
